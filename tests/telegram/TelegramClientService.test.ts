@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createHash } from "node:crypto";
+import { DrizzleQueryError } from "drizzle-orm";
 
 const startedHandlers: { start: ReturnType<typeof vi.fn>; stop: ReturnType<typeof vi.fn> }[] = [];
 
@@ -14,6 +15,7 @@ vi.mock("../../src/telegram/EventHandler", () => ({
 }));
 
 let databaseCalls = 0;
+const probeEnd = { trigger: "probe" };
 
 vi.mock("../../src/database/DatabaseClient", () => ({
 	DatabaseClient: {
@@ -81,6 +83,7 @@ describe("TelegramClientService.invalidate", () => {
 		void TelegramClientService.invalidate(
 			"session-1",
 			"receiving_updates_stalled",
+			probeEnd,
 		).then(finished);
 		await vi.advanceTimersByTimeAsync(9_000);
 		expect(finished).not.toHaveBeenCalled();
@@ -106,6 +109,7 @@ describe("TelegramClientService.invalidate", () => {
 		void TelegramClientService.invalidate(
 			"session-1",
 			"receiving_updates_stalled",
+			probeEnd,
 		).then(finished);
 		await vi.advanceTimersByTimeAsync(11_000);
 
@@ -125,7 +129,7 @@ describe("TelegramClientService.invalidate", () => {
 		});
 
 		await expect(
-			TelegramClientService.invalidate("session-1", "unauthorized"),
+			TelegramClientService.invalidate("session-1", "unauthorized", probeEnd),
 		).resolves.toBe(true);
 
 		expect(destroy).toHaveBeenCalledTimes(1);
@@ -139,7 +143,7 @@ describe("TelegramClientService.invalidate", () => {
 			destroy: vi.fn().mockRejectedValue(new Error("socket gone")),
 		});
 
-		await TelegramClientService.invalidate("session-1", "unauthorized");
+		await TelegramClientService.invalidate("session-1", "unauthorized", probeEnd);
 		await Promise.resolve();
 
 		expect(errorSpy).toHaveBeenCalledTimes(1);
@@ -150,7 +154,7 @@ describe("TelegramClientService.invalidate", () => {
 	});
 
 	it("tells Chat-X the session was removed with the reason it was given", async () => {
-		await TelegramClientService.invalidate("session-1", "logout");
+		await TelegramClientService.invalidate("session-1", "logout", probeEnd);
 
 		expect(SessionCallbackService.notify).toHaveBeenCalledWith(
 			"https://example.com/callback",
@@ -171,7 +175,7 @@ describe("TelegramClientService.invalidate", () => {
 		});
 
 		await expect(
-			TelegramClientService.invalidate("session-1", "unauthorized"),
+			TelegramClientService.invalidate("session-1", "unauthorized", probeEnd),
 		).resolves.toBe(true);
 
 		expect(invoke).toHaveBeenCalledTimes(1);
@@ -225,7 +229,7 @@ describe("TelegramClientService.invalidate keeps the session row", () => {
 	const callbackUrl = "https://example.com/callback";
 
 	interface RecordedOperation {
-		kind: "update" | "delete" | "notify";
+		kind: "update" | "delete" | "notify" | "logout";
 		table?: unknown;
 		set?: Record<string, unknown>;
 		sql?: string;
@@ -233,6 +237,7 @@ describe("TelegramClientService.invalidate keeps the session row", () => {
 	}
 
 	let operations: RecordedOperation[];
+	let failDisconnectedUpdate = false;
 	let returningRowQueue: Record<string, unknown>[][];
 
 	function useRecordingDatabase(): void {
@@ -248,7 +253,11 @@ describe("TelegramClientService.invalidate keeps the session row", () => {
 					where: (condition: SQL) => {
 						const query = dialect.sqlToQuery(condition);
 						operations.push({ kind: "update", table, set, sql: query.sql, params: query.params });
-						return Object.assign(Promise.resolve({ rowCount: 1 }), {
+						const outcome =
+							failDisconnectedUpdate && set.status === "disconnected"
+								? Promise.reject(new Error("database unavailable"))
+								: Promise.resolve({ rowCount: 1 });
+						return Object.assign(outcome, {
 							returning: () => Promise.resolve(returningRowQueue.shift() ?? []),
 						});
 					},
@@ -292,6 +301,7 @@ describe("TelegramClientService.invalidate keeps the session row", () => {
 
 	beforeEach(() => {
 		process.env.SERVER_NAME = "server-a";
+		failDisconnectedUpdate = false;
 		operations = [];
 		returningRowQueue = [[endedSessionRow()]];
 		useRecordingDatabase();
@@ -310,7 +320,7 @@ describe("TelegramClientService.invalidate keeps the session row", () => {
 	});
 
 	it("marks only the active session of this server as disconnecting with the reason", async () => {
-		await TelegramClientService.invalidate("session-1", "SESSION_REVOKED" as never);
+		await TelegramClientService.invalidate("session-1", "SESSION_REVOKED", probeEnd);
 
 		const [firstOperation] = operations;
 		expect(firstOperation.kind).toBe("update");
@@ -328,7 +338,7 @@ describe("TelegramClientService.invalidate keeps the session row", () => {
 	it("never deletes the session row", async () => {
 		poolClient();
 
-		await TelegramClientService.invalidate("session-1", "SESSION_REVOKED" as never);
+		await TelegramClientService.invalidate("session-1", "SESSION_REVOKED", probeEnd);
 
 		expect(
 			operations.filter((operation) => operation.kind === "delete" && operation.table === telegramSessions),
@@ -336,7 +346,7 @@ describe("TelegramClientService.invalidate keeps the session row", () => {
 	});
 
 	it("deletes the queued messages and the tenant state of the ended session", async () => {
-		await TelegramClientService.invalidate("session-1", "SESSION_REVOKED" as never);
+		await TelegramClientService.invalidate("session-1", "SESSION_REVOKED", probeEnd);
 
 		const deletes = operations.filter((operation) => operation.kind === "delete");
 		expect(deletes.map((operation) => operation.table)).toEqual(
@@ -350,7 +360,7 @@ describe("TelegramClientService.invalidate keeps the session row", () => {
 	it("logs out once and destroys the client when the session is pooled", async () => {
 		const { invoke, destroy } = poolClient();
 
-		await TelegramClientService.invalidate("session-1", "SESSION_REVOKED" as never);
+		await TelegramClientService.invalidate("session-1", "SESSION_REVOKED", probeEnd);
 
 		expect(invoke).toHaveBeenCalledTimes(1);
 		expect(destroy).toHaveBeenCalledTimes(1);
@@ -358,22 +368,72 @@ describe("TelegramClientService.invalidate keeps the session row", () => {
 	});
 
 	it("tries no logout when the session is not pooled but still deletes its queued messages and tells Chat-X", async () => {
-		await TelegramClientService.invalidate("session-1", "unreachable" as never);
+		await TelegramClientService.invalidate("session-1", "unreachable", probeEnd);
 
 		expect(operations.some((operation) => operation.kind === "delete")).toBe(true);
 		expect(SessionCallbackService.notify).toHaveBeenCalledTimes(1);
 	});
 
 	it("writes the database first, then tells Chat-X once, then marks the row disconnected", async () => {
-		await TelegramClientService.invalidate("session-1", "SESSION_REVOKED" as never);
+		await TelegramClientService.invalidate("session-1", "SESSION_REVOKED", probeEnd);
 
 		const order = operations.map((operation) =>
 			operation.kind === "update" ? `update:${String(operation.set?.status)}` : operation.kind,
 		);
 		expect(order[0]).toBe("update:disconnecting");
+		expect(order[1]).toBe("notify");
 		expect(order.filter((step) => step === "notify")).toHaveLength(1);
-		expect(order.indexOf("notify")).toBeGreaterThan(order.lastIndexOf("delete"));
-		expect(order.slice(-2)).toEqual(["notify", "update:disconnected"]);
+		expect(order.indexOf("update:disconnected")).toBeGreaterThan(order.indexOf("notify"));
+	});
+
+	it("tells Chat-X right after the row is marked disconnecting, before the logout and before the queued messages are deleted", async () => {
+		const invoke = vi.fn(async () => {
+			operations.push({ kind: "logout" });
+			return true;
+		});
+		(TelegramClientService as any).pool.set("session-1", {
+			getClient: () => ({ invoke }),
+			destroy: vi.fn().mockResolvedValue(undefined),
+		});
+		let pooledWhileNoticeIsSent: boolean | undefined;
+		vi.mocked(SessionCallbackService.notify).mockImplementation(async () => {
+			pooledWhileNoticeIsSent = TelegramClientService.isPooled("session-1");
+			operations.push({ kind: "notify" });
+			return true;
+		});
+
+		await TelegramClientService.invalidate("session-1", "SESSION_REVOKED", probeEnd);
+
+		const order = operations.map((operation) =>
+			operation.kind === "update" ? `update:${String(operation.set?.status)}` : operation.kind,
+		);
+		expect(pooledWhileNoticeIsSent).toBe(false);
+		expect(order[0]).toBe("update:disconnecting");
+		expect(order[1]).toBe("notify");
+		expect(order.indexOf("logout")).toBeGreaterThan(order.indexOf("notify"));
+		for (let position = 0; position < order.length; position++) {
+			if (order[position] === "delete") expect(position).toBeGreaterThan(order.indexOf("logout"));
+		}
+		expect(order.filter((step) => step === "delete")).toHaveLength(2);
+	});
+
+	it("still logs out, closes the client and deletes the queued messages when the end notice cannot be recorded, and answers true", async () => {
+		failDisconnectedUpdate = true;
+		const { invoke, destroy } = poolClient();
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+		await expect(
+			TelegramClientService.invalidate("session-1", "SESSION_REVOKED", probeEnd),
+		).resolves.toBe(true);
+
+		expect(invoke).toHaveBeenCalledTimes(1);
+		expect(destroy).toHaveBeenCalledTimes(1);
+		expect(TelegramClientService.isPooled("session-1")).toBe(false);
+		expect(operations.filter((operation) => operation.kind === "delete")).toHaveLength(2);
+		expect(statusUpdates("disconnected")).toHaveLength(1);
+		expect(errorSpy).toHaveBeenCalledTimes(1);
+		expect(String(errorSpy.mock.calls[0][0])).toContain("id=7");
+		expect(String(errorSpy.mock.calls[0][0])).toContain("database unavailable");
 	});
 
 	it("does nothing and answers false when no active session of this server matches", async () => {
@@ -381,7 +441,7 @@ describe("TelegramClientService.invalidate keeps the session row", () => {
 		const { invoke, destroy } = poolClient();
 
 		await expect(
-			TelegramClientService.invalidate("session-1", "SESSION_REVOKED" as never),
+			TelegramClientService.invalidate("session-1", "SESSION_REVOKED", probeEnd),
 		).resolves.toBe(false);
 
 		expect(operations).toHaveLength(1);
@@ -395,8 +455,8 @@ describe("TelegramClientService.invalidate keeps the session row", () => {
 		const { invoke } = poolClient();
 
 		const [firstResult, secondResult] = await Promise.all([
-			TelegramClientService.invalidate("session-1", "SESSION_REVOKED" as never),
-			TelegramClientService.invalidate("session-1", "logout"),
+			TelegramClientService.invalidate("session-1", "SESSION_REVOKED", probeEnd),
+			TelegramClientService.invalidate("session-1", "logout", probeEnd),
 		]);
 
 		expect([firstResult, secondResult]).toEqual([true, false]);
@@ -408,7 +468,7 @@ describe("TelegramClientService.invalidate keeps the session row", () => {
 		vi.mocked(SessionCallbackService.notify).mockResolvedValue(false);
 
 		await expect(
-			TelegramClientService.invalidate("session-1", "SESSION_REVOKED" as never),
+			TelegramClientService.invalidate("session-1", "SESSION_REVOKED", probeEnd),
 		).resolves.toBe(true);
 
 		expect(statusUpdates("disconnecting")).toHaveLength(1);
@@ -420,11 +480,123 @@ describe("TelegramClientService.invalidate keeps the session row", () => {
 		["SESSION_REVOKED", "telegram_session_disconnected"],
 		["unreachable", "telegram_session_disconnected"],
 	])("sends one %s end as %s and no other lifecycle event", async (reason, expectedEvent) => {
-		await TelegramClientService.invalidate("session-1", reason as never);
+		await TelegramClientService.invalidate("session-1", reason, probeEnd);
 
 		expect(SessionCallbackService.notify).toHaveBeenCalledTimes(1);
 		expect(vi.mocked(SessionCallbackService.notify).mock.calls[0][1]).toBe(expectedEvent);
 		expect(vi.mocked(SessionCallbackService.notify).mock.calls[0][5]).toBe(reason);
+	});
+});
+
+describe("TelegramClientService.invalidate end log line", () => {
+	const SESSION_ROW_ID = 7n;
+	const sessionString = "secret-session-string-5b2e";
+	let returningRows: Record<string, unknown>[];
+
+	beforeEach(() => {
+		returningRows = [
+			{ id: SESSION_ROW_ID, telegram_user_id: "42", callback_url: "https://example.com/callback" },
+		];
+		const database = {
+			update: () => ({
+				set: () => ({
+					where: () =>
+						Object.assign(Promise.resolve({ rowCount: 1 }), {
+							returning: () => Promise.resolve(returningRows),
+						}),
+				}),
+			}),
+			delete: () => ({ where: () => Promise.resolve({ rowCount: 1 }) }),
+		};
+		vi.spyOn(DatabaseClient, "getInstance").mockReturnValue({
+			execute: (operation: (database: unknown) => unknown) => operation(database),
+		} as unknown as DatabaseClient);
+		vi.mocked(SessionCallbackService.notify).mockReset();
+		vi.mocked(SessionCallbackService.notify).mockResolvedValue(true);
+	});
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	function endLines(logSpy: ReturnType<typeof vi.spyOn>): string[] {
+		return logSpy.mock.calls
+			.map(([line]) => String(line))
+			.filter((line) => line.includes("disconnected reason="));
+	}
+
+	it("writes one line with the row id, the user, the reason, the trigger, the failing time and the full error", async () => {
+		const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+
+		await TelegramClientService.invalidate(sessionString, "SESSION_REVOKED", {
+			trigger: "probe",
+			failingSince: "2026-11-27T10:00:00.000Z",
+			error: new Error("RPCError 401: SESSION_REVOKED (caused by updates.GetState)"),
+		});
+
+		expect(endLines(logSpy)).toEqual([
+			"[Session] Session id=7 user=42 disconnected reason=SESSION_REVOKED trigger=probe failingSince=2026-11-27T10:00:00.000Z error=RPCError 401: SESSION_REVOKED (caused by updates.GetState)",
+		]);
+	});
+
+	it("never writes the session string or a line break when the end error is a database error", async () => {
+		const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+
+		await TelegramClientService.invalidate("session-1", "SESSION_REVOKED", {
+			trigger: "reconnect",
+			error: new DrizzleQueryError(
+				'select "id" from "telegram_sessions" where "session_id" = $1',
+				[sessionString],
+				new Error("connect ECONNREFUSED 10.0.0.1:5432"),
+			),
+		});
+
+		const lines = endLines(logSpy);
+		expect(lines).toHaveLength(1);
+		expect(lines[0]).toContain("error=connect ECONNREFUSED 10.0.0.1:5432");
+		expect(lines[0]).not.toContain(sessionString);
+		expect(lines[0]).not.toContain(String.fromCharCode(10));
+	});
+
+	it("writes none for the failing time and the error when the caller has none", async () => {
+		const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+
+		await TelegramClientService.invalidate(sessionString, "logout", { trigger: "logout" });
+
+		expect(endLines(logSpy)).toEqual([
+			"[Session] Session id=7 user=42 disconnected reason=logout trigger=logout failingSince=none error=none",
+		]);
+	});
+
+	it("never writes the session string", async () => {
+		const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+		vi.spyOn(console, "warn").mockImplementation(() => {});
+
+		await TelegramClientService.invalidate(sessionString, "unreachable", {
+			trigger: "reconnect",
+			error: new Error("connect ECONNREFUSED"),
+		});
+
+		expect(endLines(logSpy)).toHaveLength(1);
+		expect(JSON.stringify(logSpy.mock.calls)).not.toContain(sessionString);
+	});
+
+	it("writes no line when no active session matched", async () => {
+		returningRows = [];
+		const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+
+		await TelegramClientService.invalidate(sessionString, "SESSION_REVOKED", probeEnd);
+
+		expect(endLines(logSpy)).toHaveLength(0);
+	});
+
+	it("writes one line even when Chat-X does not accept the callback", async () => {
+		vi.mocked(SessionCallbackService.notify).mockResolvedValue(false);
+		const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+
+		await TelegramClientService.invalidate(sessionString, "SESSION_REVOKED", probeEnd);
+
+		expect(endLines(logSpy)).toHaveLength(1);
 	});
 });
 

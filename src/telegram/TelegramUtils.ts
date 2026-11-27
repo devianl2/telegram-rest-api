@@ -101,6 +101,15 @@ export class TelegramUtils {
 		return error instanceof Error ? error.message : "unknown error";
 	}
 
+	static telegramErrorCode(error: unknown): string | null {
+		if (!(error instanceof Error) || !("errorMessage" in error)) return null;
+
+		const errorMessage = (error as Error & { errorMessage: unknown }).errorMessage;
+		return typeof errorMessage === "string" && /^[A-Z][A-Z0-9_]*$/.test(errorMessage)
+			? errorMessage
+			: null;
+	}
+
 	static hashSession(sessionId: string): string {
 		return createHash("sha256").update(sessionId, "utf8").digest("hex");
 	}

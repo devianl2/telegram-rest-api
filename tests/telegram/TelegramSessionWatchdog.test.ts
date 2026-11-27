@@ -64,6 +64,7 @@ interface FakeSession {
 	serverPosition: number;
 	localPosition: number | undefined;
 	probeError: Error | undefined;
+	connected: boolean;
 	catchUp: () => Promise<void>;
 }
 
@@ -78,6 +79,7 @@ function addSession(
 		serverPosition,
 		localPosition,
 		probeError: undefined,
+		connected: true,
 		catchUp: vi.fn(async () => {}),
 	};
 	sessions.set(sessionId, session);
@@ -93,6 +95,7 @@ function addSession(
 function fakeClientOf(session: FakeSession) {
 	return {
 		getClient: () => ({
+			connected: session.connected,
 			invoke: async () => {
 				if (session.probeError) throw session.probeError;
 				return new Api.updates.State({
@@ -203,7 +206,7 @@ describe("TelegramSessionWatchdog stalled sessions", () => {
 
 		await tickAfter(watchdog, 1);
 
-		expect(invalidate).toHaveBeenCalledWith("stalled", "receiving_updates_stalled");
+		expect(invalidate).toHaveBeenCalledWith("stalled", "receiving_updates_stalled", expect.objectContaining({ trigger: "stalled" }));
 	});
 
 	it("resets the stall timer when the local position moves", async () => {
@@ -218,10 +221,7 @@ describe("TelegramSessionWatchdog stalled sessions", () => {
 
 		await tickAfter(watchdog, 1);
 
-		expect(invalidate).toHaveBeenCalledWith(
-			"catching-up",
-			"receiving_updates_stalled",
-		);
+		expect(invalidate).toHaveBeenCalledWith("catching-up", "receiving_updates_stalled", expect.objectContaining({ trigger: "stalled" }));
 	});
 
 	it("skips a session without update state", async () => {
@@ -245,6 +245,7 @@ describe("TelegramSessionWatchdog stalled sessions", () => {
 		expect(invalidate).not.toHaveBeenCalledWith(
 			"probe-failed",
 			"receiving_updates_stalled",
+			expect.anything(),
 		);
 		expect(notify).not.toHaveBeenCalledWith(
 			expect.anything(),
@@ -271,10 +272,7 @@ describe("TelegramSessionWatchdog stalled sessions", () => {
 
 		await tickAfter(watchdog, 5);
 
-		expect(invalidate).toHaveBeenCalledWith(
-			"probe-failed",
-			"receiving_updates_stalled",
-		);
+		expect(invalidate).toHaveBeenCalledWith("probe-failed", "receiving_updates_stalled", expect.objectContaining({ trigger: "stalled" }));
 	});
 
 	it("disconnects the one stalled session among healthy ones", async () => {
@@ -287,7 +285,7 @@ describe("TelegramSessionWatchdog stalled sessions", () => {
 		await tickAfter(watchdog, 5);
 
 		expect(invalidate).toHaveBeenCalledTimes(1);
-		expect(invalidate).toHaveBeenCalledWith("stalled", "receiving_updates_stalled");
+		expect(invalidate).toHaveBeenCalledWith("stalled", "receiving_updates_stalled", expect.objectContaining({ trigger: "stalled" }));
 	});
 
 	it("disconnects nobody when sessions fall behind on different ticks and most are behind", async () => {
@@ -343,7 +341,7 @@ describe("TelegramSessionWatchdog stalled sessions", () => {
 		await tickAfter(watchdog, 5);
 
 		expect(session.catchUp).toHaveBeenCalledTimes(1);
-		expect(invalidate).toHaveBeenCalledWith("hung", "receiving_updates_stalled");
+		expect(invalidate).toHaveBeenCalledWith("hung", "receiving_updates_stalled", expect.objectContaining({ trigger: "stalled" }));
 	});
 
 	it("notes in the log that the watchdog asks a lagging session to catch up, at most once per ten minutes", async () => {
@@ -370,7 +368,7 @@ describe("TelegramSessionWatchdog stalled sessions", () => {
 		pendingLookupFailures = 1;
 		await tickAfter(watchdog, 1);
 
-		expect(invalidate).toHaveBeenCalledWith("stalled", "receiving_updates_stalled");
+		expect(invalidate).toHaveBeenCalledWith("stalled", "receiving_updates_stalled", expect.objectContaining({ trigger: "stalled" }));
 	});
 
 	it("logs no catch-up line for a session that never falls behind", async () => {
@@ -439,22 +437,20 @@ describe("TelegramSessionWatchdog stalled sessions", () => {
 		await tickAfter(watchdog, 5);
 
 		expect(invalidate).toHaveBeenCalledTimes(1);
-		expect(invalidate).toHaveBeenCalledWith("stalled", "receiving_updates_stalled");
+		expect(invalidate).toHaveBeenCalledWith("stalled", "receiving_updates_stalled", expect.objectContaining({ trigger: "stalled" }));
 		expect(notify).not.toHaveBeenCalled();
 	});
 
-	it("logs the removal of a stalled session without a Telegram error", async () => {
-		const logSpy = vi.spyOn(console, "log");
+	it("ends a stalled session with the stalled reason and trigger and no failing time", async () => {
 		addSession("stalled", 500, 100);
 
 		await tickAfter(watchdog, 0);
 		await tickAfter(watchdog, 5);
 
-		const removalLines = logLinesContaining(logSpy, "removed reason=");
-		expect(removalLines).toHaveLength(1);
-		expect(removalLines[0][0]).toBe(
-			"[Watchdog] Session id=1 user=user-stalled removed reason=receiving_updates_stalled error=none",
-		);
+		const [, reason, endDetails] = invalidate.mock.calls[0];
+		expect(reason).toBe("receiving_updates_stalled");
+		expect(endDetails).toMatchObject({ trigger: "stalled" });
+		expect((endDetails as { failingSince?: string }).failingSince).toBeUndefined();
 	});
 
 	it("ends a stalled session without waiting for Chat-X to accept a callback", async () => {
@@ -465,7 +461,7 @@ describe("TelegramSessionWatchdog stalled sessions", () => {
 		await tickAfter(watchdog, 5);
 
 		expect(invalidate).toHaveBeenCalledTimes(1);
-		expect(invalidate).toHaveBeenCalledWith("stalled", "receiving_updates_stalled");
+		expect(invalidate).toHaveBeenCalledWith("stalled", "receiving_updates_stalled", expect.objectContaining({ trigger: "stalled" }));
 		expect(notify).not.toHaveBeenCalled();
 	});
 
@@ -559,7 +555,7 @@ describe("TelegramSessionWatchdog existing behaviour", () => {
 
 		expect(probeSession).toHaveBeenCalledTimes(3);
 		expect(invalidate).toHaveBeenCalledTimes(1);
-		expect(invalidate).toHaveBeenCalledWith("dead", "authorization_check_failed");
+		expect(invalidate).toHaveBeenCalledWith("dead", "authorization_check_failed", expect.objectContaining({ trigger: "probe" }));
 		expect(authorizationCheckFailedCallbacks()).toHaveLength(0);
 	});
 
@@ -582,34 +578,8 @@ describe("TelegramSessionWatchdog existing behaviour", () => {
 
 		await runTickThroughCredentialRetries();
 
-		expect(invalidate).toHaveBeenCalledWith("dead", "authorization_check_failed");
+		expect(invalidate).toHaveBeenCalledWith("dead", "authorization_check_failed", expect.objectContaining({ trigger: "probe" }));
 		expect(notify).not.toHaveBeenCalled();
-	});
-
-	it("logs one removal line with the row id, the Telegram user, the reason and the Telegram error, never the session string", async () => {
-		const logSpy = vi.spyOn(console, "log");
-		const sessionString = "auth-key-session-string";
-		failWithDeadCredentials(addSession(sessionString, 100, 100));
-		sessionRows[0].telegram_user_id = "777";
-
-		await runTickThroughCredentialRetries();
-
-		const removalLines = logLinesContaining(logSpy, "removed reason=");
-		expect(removalLines).toHaveLength(1);
-		expect(removalLines[0][0]).toBe(
-			"[Watchdog] Session id=1 user=777 removed reason=authorization_check_failed error=AUTH_KEY_UNREGISTERED",
-		);
-		expect(logLinesContaining(logSpy, sessionString)).toHaveLength(0);
-	});
-
-	it("logs no removal line when the session row was already gone", async () => {
-		const logSpy = vi.spyOn(console, "log");
-		failWithDeadCredentials(addSession("dead", 100, 100));
-		invalidate.mockResolvedValue(false);
-
-		await runTickThroughCredentialRetries();
-
-		expect(logLinesContaining(logSpy, "removed reason=")).toHaveLength(0);
 	});
 
 	describe("a session missing from the pool", () => {
@@ -626,21 +596,31 @@ describe("TelegramSessionWatchdog existing behaviour", () => {
 			await runTickThroughCredentialRetries();
 
 			expect(invalidate).toHaveBeenCalledTimes(1);
-			expect(invalidate).toHaveBeenCalledWith("missing", "authorization_check_failed");
+			expect(invalidate).toHaveBeenCalledWith("missing", "authorization_check_failed", expect.objectContaining({ trigger: "reconnect" }));
 			expect(authorizationCheckFailedCallbacks()).toHaveLength(0);
 		});
 
-		it("logs the first Telegram error when it is removed", async () => {
-			const logSpy = vi.spyOn(console, "log");
+		it("gives the Telegram code of the reconnect error as the reason", async () => {
+			vi.mocked(TelegramClientService.initialize).mockRejectedValue(
+				Object.assign(new Error("RPCError 406: AUTH_KEY_DUPLICATED"), {
+					errorMessage: "AUTH_KEY_DUPLICATED",
+					code: 406,
+				}),
+			);
 
 			await runTickThroughCredentialRetries();
 
+			expect(invalidate).toHaveBeenCalledWith("missing", "AUTH_KEY_DUPLICATED", expect.objectContaining({ trigger: "reconnect" }));
+		});
+
+		it("ends it with the reconnect trigger and the Telegram error that ended the retries", async () => {
+			await runTickThroughCredentialRetries();
+
 			expect(TelegramClientService.initialize).toHaveBeenCalledTimes(3);
-			const removalLines = logLinesContaining(logSpy, "removed reason=");
-			expect(removalLines).toHaveLength(1);
-			expect(removalLines[0][0]).toBe(
-				"[Watchdog] Session id=1 user=user-missing removed reason=authorization_check_failed error=AUTH_KEY_UNREGISTERED",
-			);
+			expect(invalidate).toHaveBeenCalledTimes(1);
+			const [, , endDetails] = invalidate.mock.calls[0];
+			expect(endDetails).toMatchObject({ trigger: "reconnect" });
+			expect((endDetails as { error: Error }).error.message).toBe("AUTH_KEY_UNREGISTERED");
 		});
 	});
 
@@ -836,7 +816,7 @@ describe("TelegramSessionWatchdog failed authorization checks", () => {
 		await failChecksEvery(10, 19);
 
 		expect(invalidate).toHaveBeenCalledTimes(1);
-		expect(invalidate).toHaveBeenCalledWith("flaky", "authorization_check_failed");
+		expect(invalidate).toHaveBeenCalledWith("flaky", "no_response", expect.objectContaining({ trigger: "probe" }));
 		expect(notify).not.toHaveBeenCalled();
 	});
 
@@ -850,7 +830,7 @@ describe("TelegramSessionWatchdog failed authorization checks", () => {
 
 		await failChecksEvery(60, 1);
 
-		expect(invalidate).toHaveBeenCalledWith("flaky", "authorization_check_failed");
+		expect(invalidate).toHaveBeenCalledWith("flaky", "no_response", expect.objectContaining({ trigger: "probe" }));
 	});
 
 	it("needs at least three failed checks even when three minutes have passed", async () => {
@@ -864,7 +844,7 @@ describe("TelegramSessionWatchdog failed authorization checks", () => {
 
 		await failChecksEvery(60, 1);
 
-		expect(invalidate).toHaveBeenCalledWith("flaky", "authorization_check_failed");
+		expect(invalidate).toHaveBeenCalledWith("flaky", "no_response", expect.objectContaining({ trigger: "probe" }));
 	});
 
 	it("restarts the three minutes after a successful check", async () => {
@@ -881,7 +861,7 @@ describe("TelegramSessionWatchdog failed authorization checks", () => {
 
 		await failChecksEvery(60, 1);
 
-		expect(invalidate).toHaveBeenCalledWith("flaky", "authorization_check_failed");
+		expect(invalidate).toHaveBeenCalledWith("flaky", "no_response", expect.objectContaining({ trigger: "probe" }));
 	});
 
 	it("keeps the time failed before a tick where most sessions fail and does not count the outage", async () => {
@@ -901,7 +881,7 @@ describe("TelegramSessionWatchdog failed authorization checks", () => {
 		await failChecksEvery(60, 1);
 
 		expect(invalidate).toHaveBeenCalledTimes(1);
-		expect(invalidate).toHaveBeenCalledWith("flaky", "authorization_check_failed");
+		expect(invalidate).toHaveBeenCalledWith("flaky", "no_response", expect.objectContaining({ trigger: "probe" }));
 	});
 
 	function setProbeFailing(session: FakeSession, failing: boolean): void {
@@ -918,7 +898,7 @@ describe("TelegramSessionWatchdog failed authorization checks", () => {
 		}
 
 		expect(invalidate).toHaveBeenCalledTimes(1);
-		expect(invalidate).toHaveBeenCalledWith("dead", "authorization_check_failed");
+		expect(invalidate).toHaveBeenCalledWith("dead", "no_response", expect.objectContaining({ trigger: "probe" }));
 	});
 
 	it("still revokes a session failing alone when two of three sessions fail now and then", async () => {
@@ -931,7 +911,7 @@ describe("TelegramSessionWatchdog failed authorization checks", () => {
 		}
 
 		expect(invalidate).toHaveBeenCalledTimes(1);
-		expect(invalidate).toHaveBeenCalledWith("dead", "authorization_check_failed");
+		expect(invalidate).toHaveBeenCalledWith("dead", "no_response", expect.objectContaining({ trigger: "probe" }));
 	});
 
 	it("does not count a five minute outage and revokes after three minutes of failing alone", async () => {
@@ -949,7 +929,7 @@ describe("TelegramSessionWatchdog failed authorization checks", () => {
 		await failChecksEvery(60, 1);
 
 		expect(invalidate).toHaveBeenCalledTimes(1);
-		expect(invalidate).toHaveBeenCalledWith("dead", "authorization_check_failed");
+		expect(invalidate).toHaveBeenCalledWith("dead", "no_response", expect.objectContaining({ trigger: "probe" }));
 	});
 
 	it("adds the time failed alone before and after an outage", async () => {
@@ -968,7 +948,7 @@ describe("TelegramSessionWatchdog failed authorization checks", () => {
 		await failChecksEvery(10, 1);
 
 		expect(invalidate).toHaveBeenCalledTimes(1);
-		expect(invalidate).toHaveBeenCalledWith("dead", "authorization_check_failed");
+		expect(invalidate).toHaveBeenCalledWith("dead", "no_response", expect.objectContaining({ trigger: "probe" }));
 	});
 
 	it("forgets earlier failures of a session that passes on a tick where most sessions fail", async () => {
@@ -989,7 +969,7 @@ describe("TelegramSessionWatchdog failed authorization checks", () => {
 		await failChecksEvery(60, 1);
 
 		expect(invalidate).toHaveBeenCalledTimes(1);
-		expect(invalidate).toHaveBeenCalledWith("flaky", "authorization_check_failed");
+		expect(invalidate).toHaveBeenCalledWith("flaky", "no_response", expect.objectContaining({ trigger: "probe" }));
 	});
 
 	it("logs that all sessions failed at most once per ten minutes during a long outage", async () => {
@@ -1027,21 +1007,104 @@ describe("TelegramSessionWatchdog failed authorization checks", () => {
 		await failChecksEvery(60, 4);
 
 		expect(notify).not.toHaveBeenCalled();
-		expect(invalidate).toHaveBeenCalledWith("orphan", "authorization_check_failed");
-		expect(logLinesContaining(logSpy, "consecutive times — revoked")).toHaveLength(1);
+		expect(invalidate).toHaveBeenCalledWith("orphan", "no_response", expect.objectContaining({ trigger: "probe" }));
+		expect(logLinesContaining(logSpy, "consecutive times — revoked")).toHaveLength(0);
 	});
 
-	it("logs the Telegram error of the probe that led to the removal", async () => {
-		const logSpy = vi.spyOn(console, "log");
-		addFlakySession("flaky");
+	describe("the reason an ended session is given", () => {
+		function telegramError(errorMessage: string, code: number): Error {
+			return Object.assign(new Error(`RPCError ${code}: ${errorMessage}`), { errorMessage, code });
+		}
 
-		await failChecksEvery(10, 19);
+		async function endAfterThreeMinutes(): Promise<void> {
+			await failChecksEvery(10, 19);
+		}
 
-		const removalLines = logLinesContaining(logSpy, "removed reason=");
-		expect(removalLines).toHaveLength(1);
-		expect(removalLines[0][0]).toBe(
-			"[Watchdog] Session id=1 user=user-flaky removed reason=authorization_check_failed error=authorization probe timed out",
-		);
+		it("uses the Telegram code of the last probe error", async () => {
+			const session = addFlakySession("flaky");
+			session.probeError = telegramError("RPC_CALL_FAIL", 500);
+
+			await endAfterThreeMinutes();
+
+			expect(invalidate).toHaveBeenCalledTimes(1);
+			expect(invalidate).toHaveBeenCalledWith("flaky", "RPC_CALL_FAIL", expect.objectContaining({ trigger: "probe" }));
+		});
+
+		it("uses no_response when the probe timed out while the client was connected", async () => {
+			const session = addFlakySession("flaky");
+
+			await endAfterThreeMinutes();
+
+			expect(invalidate).toHaveBeenCalledWith("flaky", "no_response", expect.anything());
+		});
+
+		it("uses unreachable when the probe timed out while the client was not connected", async () => {
+			const session = addFlakySession("flaky");
+			session.connected = false;
+
+			await endAfterThreeMinutes();
+
+			expect(invalidate).toHaveBeenCalledWith("flaky", "unreachable", expect.anything());
+		});
+
+		it("uses connection_lost when the library says it cannot send while disconnected", async () => {
+			const session = addFlakySession("flaky");
+			session.probeError = new Error("Cannot send requests while disconnected. Please reconnect.");
+			session.connected = false;
+
+			await endAfterThreeMinutes();
+
+			expect(invalidate).toHaveBeenCalledWith("flaky", "connection_lost", expect.anything());
+		});
+
+		it("uses the system code of a network error", async () => {
+			const session = addFlakySession("flaky");
+			session.probeError = Object.assign(new Error("connect ECONNREFUSED 149.154.167.91:443"), {
+				code: "ECONNREFUSED",
+			});
+
+			await endAfterThreeMinutes();
+
+			expect(invalidate).toHaveBeenCalledWith("flaky", "ECONNREFUSED", expect.anything());
+		});
+
+		it("uses the reason of the last probe error when the error changed during the three minutes", async () => {
+			const session = addFlakySession("flaky");
+			await failChecksEvery(10, 9);
+			session.probeError = telegramError("RPC_CALL_FAIL", 500);
+
+			await failChecksEvery(10, 10);
+
+			expect(invalidate).toHaveBeenCalledWith("flaky", "RPC_CALL_FAIL", expect.anything());
+		});
+
+		it("uses the Telegram code of a confirmed credential error", async () => {
+			const session = addSession("revoked", 100, 100);
+			session.probeError = telegramError("SESSION_REVOKED", 401);
+
+			const tick = runTick(watchdog);
+			await vi.advanceTimersByTimeAsync(20_000);
+			await tick;
+
+			expect(invalidate).toHaveBeenCalledTimes(1);
+			expect(invalidate).toHaveBeenCalledWith("revoked", "SESSION_REVOKED", expect.objectContaining({ trigger: "probe" }));
+		});
+
+		it("passes the time of the first failed check and the last probe error to the end flow", async () => {
+			const session = addFlakySession("flaky");
+			const probeError = new Error("authorization probe timed out");
+			session.probeError = probeError;
+			const clockStart = Date.now();
+
+			await failChecksEvery(10, 19);
+
+			const [, , endDetails] = invalidate.mock.calls[0];
+			expect(endDetails).toEqual({
+				trigger: "probe",
+				failingSince: new Date(clockStart + 10_000).toISOString(),
+				error: probeError,
+			});
+		});
 	});
 
 	it("logs the failed checks at most once per ten minutes", async () => {
@@ -1095,5 +1158,34 @@ describe("TelegramSessionWatchdog tick errors", () => {
 
 		expect(everythingLogged()).not.toContain(sessionString);
 		expect(everythingLogged()).toContain("connect ECONNREFUSED");
+	});
+});
+
+describe("TelegramSessionWatchdog revoke log", () => {
+	let watchdog: TelegramSessionWatchdog;
+
+	beforeEach(() => {
+		prepareWatchdogEnvironment();
+		watchdog = new TelegramSessionWatchdog();
+		vi.spyOn(console, "warn").mockImplementation(() => {});
+	});
+
+	afterEach(() => {
+		vi.useRealTimers();
+		vi.restoreAllMocks();
+	});
+
+	it("writes no revoked line when the end flow found no active session to end", async () => {
+		const logSpy = vi.spyOn(console, "log");
+		invalidate.mockResolvedValue(false);
+		addSession("flaky", 100, 100).probeError = new Error("authorization probe timed out");
+
+		for (let check = 0; check < 19; check++) {
+			await vi.advanceTimersByTimeAsync(10_000);
+			await runTick(watchdog);
+		}
+
+		expect(invalidate).toHaveBeenCalled();
+		expect(logLinesContaining(logSpy, "revoked")).toHaveLength(0);
 	});
 });

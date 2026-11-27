@@ -6,14 +6,18 @@ import { EventHandler, type SentMessageContext } from "./EventHandler";
 import { DatabaseClient } from "../database/DatabaseClient";
 import { SessionStatus } from "../database/constants/SessionStatus";
 import { TelegramClientInterface } from "./interface/Telegram";
-import {
-	SessionCallbackService,
-	type SessionLifecycleReason,
-} from "../services/SessionCallbackService";
+import { SessionCallbackService } from "../services/SessionCallbackService";
+import { SessionDisconnectReason } from "./SessionDisconnectReason";
 import { messages, telegramSessions, tenantMessageState } from "../database/schema";
 import { TelegramUtils } from "./TelegramUtils";
 
 const LOGOUT_DEADLINE_MS = 10_000;
+
+export interface SessionEndDetails {
+	trigger: string;
+	failingSince?: string;
+	error?: unknown;
+}
 
 interface TelegramSessionRecord {
 	id: bigint;
@@ -160,17 +164,18 @@ export class TelegramClientService implements TelegramClientInterface {
 
 	/**
 	 * Ends an active session: marks its row `disconnecting` with the reason,
-	 * logs out from Telegram (only when pooled), deletes its queued messages,
-	 * removes it from the pool, then tells Chat-X once. The row is kept and
-	 * becomes `disconnected` when Chat-X accepts the callback; until then the
-	 * watchdog sends the callback again.
+	 * takes it out of the pool, tells Chat-X once, then logs out from Telegram
+	 * (only when it was pooled), closes the client and deletes its queued
+	 * messages. The row is kept and becomes `disconnected` when Chat-X accepts
+	 * the callback; until then the watchdog sends the callback again.
 	 *
 	 * Returns `false` if no active session matches on this server, so callers
 	 * can distinguish between a valid end and an invalid/foreign/ended session.
 	 */
 	static async invalidate(
 		sessionId: string,
-		reason: SessionLifecycleReason,
+		reason: string,
+		endDetails: SessionEndDetails,
 	): Promise<boolean> {
 		TelegramClientService.stopEventHandler(sessionId);
 
@@ -201,10 +206,27 @@ export class TelegramClientService implements TelegramClientInterface {
 			return false;
 		}
 
-		const pooledClient = TelegramClientService.pool.get(sessionId);
-		if (pooledClient) {
-			TelegramClientService.pool.delete(sessionId);
+		console.log(
+			`[Session] Session id=${endedRow.id} user=${endedRow.telegram_user_id} disconnected reason=${reason} trigger=${endDetails.trigger} failingSince=${endDetails.failingSince ?? "none"} error=${endDetails.error === undefined ? "none" : TelegramUtils.loggableErrorMessage(endDetails.error)}`,
+		);
 
+		const pooledClient = TelegramClientService.pool.get(sessionId);
+		TelegramClientService.pool.delete(sessionId);
+
+		try {
+			await TelegramClientService.notifySessionEnded(
+				sessionId,
+				endedRow.callback_url,
+				endedRow.telegram_user_id,
+				reason,
+			);
+		} catch (noticeError) {
+			console.error(
+				`[Session] Sending the end notice failed for session id=${endedRow.id}: ${TelegramUtils.loggableErrorMessage(noticeError)}`,
+			);
+		}
+
+		if (pooledClient) {
 			try {
 				await TelegramUtils.withTimeout(
 					pooledClient.getClient().invoke(new Api.auth.LogOut()),
@@ -232,13 +254,6 @@ export class TelegramClientService implements TelegramClientInterface {
 				.where(eq(tenantMessageState.session_id, endedRow.id)),
 		);
 
-		await TelegramClientService.notifySessionEnded(
-			sessionId,
-			endedRow.callback_url,
-			endedRow.telegram_user_id,
-			reason,
-		);
-
 		return true;
 	}
 
@@ -246,9 +261,9 @@ export class TelegramClientService implements TelegramClientInterface {
 		sessionId: string,
 		callbackUrl: string,
 		telegramUserId: string,
-		reason: SessionLifecycleReason,
+		reason: string,
 	): Promise<boolean> {
-		const userLoggedOut = reason === "logout";
+		const userLoggedOut = reason === SessionDisconnectReason.LOGOUT;
 		const accepted = callbackUrl
 			? await SessionCallbackService.notify(
 					callbackUrl,

@@ -179,3 +179,41 @@ describe("TelegramUtils.loggableErrorMessage", () => {
 		},
 	);
 });
+
+describe("TelegramUtils.telegramErrorCode", () => {
+	it("returns the Telegram code of an error that carries one", () => {
+		const error = Object.assign(new Error("RPCError 401: SESSION_REVOKED"), {
+			errorMessage: "SESSION_REVOKED",
+		});
+
+		expect(TelegramUtils.telegramErrorCode(error)).toBe("SESSION_REVOKED");
+	});
+
+	it("accepts digits and underscores after the first capital letter", () => {
+		const error = Object.assign(new Error("flood"), { errorMessage: "FLOOD_WAIT_200" });
+
+		expect(TelegramUtils.telegramErrorCode(error)).toBe("FLOOD_WAIT_200");
+	});
+
+	it.each(["session_revoked", "Session revoked", "1_STARTS_WITH_DIGIT", "", "WITH SPACE"])(
+		"returns null for the errorMessage %j that is not a Telegram code",
+		(errorMessage) => {
+			expect(TelegramUtils.telegramErrorCode(Object.assign(new Error("x"), { errorMessage }))).toBeNull();
+		},
+	);
+
+	it("returns null for an errorMessage that is not a string", () => {
+		expect(TelegramUtils.telegramErrorCode(Object.assign(new Error("x"), { errorMessage: 401 }))).toBeNull();
+	});
+
+	it("returns null for an error with no errorMessage", () => {
+		expect(TelegramUtils.telegramErrorCode(new Error("plain"))).toBeNull();
+	});
+
+	it.each([undefined, null, "SESSION_REVOKED", 42, { errorMessage: "SESSION_REVOKED" }])(
+		"returns null for the input %j that is not an Error",
+		(input) => {
+			expect(TelegramUtils.telegramErrorCode(input)).toBeNull();
+		},
+	);
+});

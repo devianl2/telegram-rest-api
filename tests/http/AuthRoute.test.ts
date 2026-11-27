@@ -64,7 +64,7 @@ describe("auth routes that look a session up by its session string", () => {
 
 		expect(response.statusCode).toBe(200);
 		expect(invalidate).toHaveBeenCalledTimes(1);
-		expect(invalidate).toHaveBeenCalledWith("session-1", "logout");
+		expect(invalidate).toHaveBeenCalledWith("session-1", "logout", { trigger: "logout" });
 	});
 
 	it("answers 404 when the session to log out is not an active session of this server", async () => {

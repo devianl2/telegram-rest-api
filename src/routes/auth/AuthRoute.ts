@@ -5,6 +5,7 @@ import { eq, and } from "drizzle-orm";
 import { BaseRoute } from "../BaseRoute";
 import { SuccessResponse, ErrorResponse } from "../../http/ApiResponse";
 import { TelegramClientService } from "../../telegram/TelegramClientService";
+import { SessionDisconnectReason, SessionEndTrigger } from "../../telegram/SessionDisconnectReason";
 import { DatabaseClient } from "../../database/DatabaseClient";
 import { SessionStatus } from "../../database/constants/SessionStatus";
 import { telegramSessions } from "../../database/schema";
@@ -321,7 +322,8 @@ export class AuthRoute extends BaseRoute {
 				try {
 					const invalidated = await TelegramClientService.invalidate(
 						sessionId,
-						"logout",
+						SessionDisconnectReason.LOGOUT,
+						{ trigger: SessionEndTrigger.LOGOUT },
 					);
 
 					if (!invalidated) {

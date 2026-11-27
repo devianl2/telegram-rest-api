@@ -4,10 +4,8 @@ import { TelegramClientService } from "./TelegramClientService";
 import { TelegramUtils } from "./TelegramUtils";
 import { DatabaseClient } from "../database/DatabaseClient";
 import { SessionStatus } from "../database/constants/SessionStatus";
-import {
-	SessionCallbackService,
-	type SessionLifecycleReason,
-} from "../services/SessionCallbackService";
+import { SessionCallbackService } from "../services/SessionCallbackService";
+import { SessionDisconnectReason, SessionEndTrigger } from "./SessionDisconnectReason";
 import { telegramSessions } from "../database/schema";
 
 interface TelegramSessionRecord {
@@ -109,11 +107,12 @@ export class TelegramSessionWatchdog {
 			failingMilliseconds: number;
 			failedChecks: number;
 			lastCountedAt: number | undefined;
+			firstFailedAt: number;
 		}
 	>();
 
 	/** Last lifecycle reason emitted per session, used to avoid callback spam. */
-	private readonly lastEmittedReason = new Map<string, SessionLifecycleReason>();
+	private readonly lastEmittedReason = new Map<string, string>();
 
 	/**
 	 * Starts the watchdog timer.
@@ -338,6 +337,7 @@ export class TelegramSessionWatchdog {
 				failingMilliseconds: 0,
 				failedChecks: 0,
 				lastCountedAt: undefined,
+				firstFailedAt: this.tickStartedAt,
 			};
 			if (failureRun.lastCountedAt !== undefined) {
 				failureRun.failingMilliseconds +=
@@ -351,14 +351,12 @@ export class TelegramSessionWatchdog {
 				failureRun.failingMilliseconds >= REVOKE_AFTER_FAILING_MS &&
 				failureRun.failedChecks >= REVOKE_AFTER_FAILED_CHECKS
 			) {
-				const revoked = await this.revokeUnauthorizedSession(sessionId);
-				if (revoked) {
-					this.failureRuns.delete(sessionId);
-					this.lastEmittedReason.delete(sessionId);
-					console.log(
-						`[Watchdog] Session unauthorized ${failureRun.failedChecks} consecutive times — revoked`,
-					);
-				}
+				await this.revokeUnauthorizedSession(
+					sessionId,
+					new Date(failureRun.firstFailedAt).toISOString(),
+				);
+				this.failureRuns.delete(sessionId);
+				this.lastEmittedReason.delete(sessionId);
 			} else {
 				this.logAtMostEvery(
 					`authorization-failed:${sessionId}`,
@@ -491,41 +489,25 @@ export class TelegramSessionWatchdog {
 				"warn",
 				`[Watchdog] Session user=${info.telegram_user_id} stopped receiving updates for ${stalled.stalledForSeconds}s (local pts=${stalled.localPosition}, server pts=${stalled.serverPosition}) — disconnecting`,
 			);
-			await this.disconnectThenRevoke(
+			await TelegramClientService.invalidate(
 				stalled.sessionId,
-				info,
-				"receiving_updates_stalled",
+				SessionDisconnectReason.RECEIVING_UPDATES_STALLED,
+				{ trigger: SessionEndTrigger.STALLED },
 			);
 		}
 	}
 
-	private async revokeUnauthorizedSession(sessionId: string): Promise<boolean> {
-		const info = await this.resolveSessionInfo(sessionId);
-		if (!info) {
-			await TelegramClientService.invalidate(sessionId, "authorization_check_failed");
-			return true;
-		}
-		return this.disconnectThenRevoke(
-			sessionId,
-			info,
-			"authorization_check_failed",
-			this.probeErrors.get(sessionId),
-		);
-	}
-
-	private async disconnectThenRevoke(
+	private async revokeUnauthorizedSession(
 		sessionId: string,
-		info: SessionInfo,
-		reason: SessionLifecycleReason,
-		telegramError?: unknown,
-	): Promise<boolean> {
-		const removed = await TelegramClientService.invalidate(sessionId, reason);
-		if (removed) {
-			console.log(
-				`[Watchdog] Session id=${info.id} user=${info.telegram_user_id} removed reason=${reason} error=${telegramError instanceof Error ? telegramError.message : "none"}`,
-			);
-		}
-		return true;
+		failingSince?: string,
+	): Promise<void> {
+		const probeError = this.probeErrors.get(sessionId);
+		const connected = TelegramClientService.getFromPool(sessionId)?.getClient().connected ?? false;
+		await TelegramClientService.invalidate(
+			sessionId,
+			SessionDisconnectReason.fromError(probeError, connected),
+			{ trigger: SessionEndTrigger.PROBE, failingSince, error: probeError },
+		);
 	}
 
 	private logAtMostEvery(
@@ -593,7 +575,7 @@ export class TelegramSessionWatchdog {
 					session.session_id,
 					session.callback_url,
 					session.telegram_user_id,
-					session.disconnect_reason as SessionLifecycleReason,
+					session.disconnect_reason as string,
 				);
 				continue;
 			}
@@ -606,7 +588,7 @@ export class TelegramSessionWatchdog {
 
 			if (
 				session.callback_url &&
-				this.lastEmittedReason.get(session.session_id) !== "reconnecting"
+				this.lastEmittedReason.get(session.session_id) !== SessionDisconnectReason.RECONNECTING
 			) {
 				await SessionCallbackService.notify(
 					session.callback_url,
@@ -614,9 +596,9 @@ export class TelegramSessionWatchdog {
 					session.session_id,
 					session.telegram_user_id,
 					"reconnecting",
-					"reconnecting",
+					SessionDisconnectReason.RECONNECTING,
 				);
-				this.lastEmittedReason.set(session.session_id, "reconnecting");
+				this.lastEmittedReason.set(session.session_id, SessionDisconnectReason.RECONNECTING);
 			}
 
 			try {
@@ -642,11 +624,10 @@ export class TelegramSessionWatchdog {
 				// session is dead for good. End it: its row leaves ACTIVE first,
 				// so the revive loop stops picking it up, and Chat-X is told.
 				if (TelegramUtils.isCredentialError(error)) {
-					await this.disconnectThenRevoke(
+					await TelegramClientService.invalidate(
 						session.session_id,
-						session,
-						"authorization_check_failed",
-						error,
+						SessionDisconnectReason.fromError(error, false),
+						{ trigger: SessionEndTrigger.RECONNECT, error },
 					);
 					this.lastEmittedReason.delete(session.session_id);
 					continue;
@@ -655,7 +636,7 @@ export class TelegramSessionWatchdog {
 				if (
 					session.callback_url &&
 					this.lastEmittedReason.get(session.session_id) !==
-						"reconnect_failed"
+						SessionDisconnectReason.RECONNECT_FAILED
 				) {
 					await SessionCallbackService.notify(
 						session.callback_url,
@@ -663,11 +644,11 @@ export class TelegramSessionWatchdog {
 						session.session_id,
 						session.telegram_user_id,
 						"disconnected",
-						"reconnect_failed",
+						SessionDisconnectReason.RECONNECT_FAILED,
 					);
 					this.lastEmittedReason.set(
 						session.session_id,
-						"reconnect_failed",
+						SessionDisconnectReason.RECONNECT_FAILED,
 					);
 				}
 			}
