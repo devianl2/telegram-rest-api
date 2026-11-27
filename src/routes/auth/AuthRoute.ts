@@ -30,6 +30,18 @@ export class AuthRoute extends BaseRoute {
 		const serverName = process.env.SERVER_NAME ?? "";
 
 		await DatabaseClient.getInstance().execute((db) =>
+			db
+				.delete(telegramSessions)
+				.where(
+					and(
+						eq(telegramSessions.telegram_user_id, telegramUserId),
+						eq(telegramSessions.server_name, serverName),
+						eq(telegramSessions.status, SessionStatus.DISCONNECTED),
+					),
+				),
+		);
+
+		await DatabaseClient.getInstance().execute((db) =>
 			db.insert(telegramSessions).values({
 				session_id: sessionId,
 				telegram_user_id: telegramUserId,
@@ -404,6 +416,7 @@ export class AuthRoute extends BaseRoute {
 											telegramSessions.server_name,
 											process.env.SERVER_NAME ?? "",
 										),
+										eq(telegramSessions.status, SessionStatus.ACTIVE),
 									),
 								),
 					);

@@ -10,7 +10,7 @@ import {
 	SessionCallbackService,
 	type SessionLifecycleReason,
 } from "../services/SessionCallbackService";
-import { telegramSessions } from "../database/schema";
+import { messages, telegramSessions, tenantMessageState } from "../database/schema";
 import { TelegramUtils } from "./TelegramUtils";
 
 const LOGOUT_DEADLINE_MS = 10_000;
@@ -150,6 +150,7 @@ export class TelegramClientService implements TelegramClientInterface {
 					and(
 						eq(telegramSessions.session_id, sessionId),
 						eq(telegramSessions.server_name, process.env.SERVER_NAME ?? ""),
+						eq(telegramSessions.status, SessionStatus.ACTIVE),
 					),
 				)
 				.limit(1),
@@ -158,12 +159,14 @@ export class TelegramClientService implements TelegramClientInterface {
 	}
 
 	/**
-	 * Invalidates a session: stops its handlers, deletes the session record
-	 * (cascades to messages and tenant state), logs out from Telegram, and
-	 * removes it from the pool.
+	 * Ends an active session: marks its row `disconnecting` with the reason,
+	 * logs out from Telegram (only when pooled), deletes its queued messages,
+	 * removes it from the pool, then tells Chat-X once. The row is kept and
+	 * becomes `disconnected` when Chat-X accepts the callback; until then the
+	 * watchdog sends the callback again.
 	 *
-	 * Returns `false` if the session does not exist on this server, so callers
-	 * can distinguish between a valid logout and an invalid/foreign session.
+	 * Returns `false` if no active session matches on this server, so callers
+	 * can distinguish between a valid end and an invalid/foreign/ended session.
 	 */
 	static async invalidate(
 		sessionId: string,
@@ -171,23 +174,30 @@ export class TelegramClientService implements TelegramClientInterface {
 	): Promise<boolean> {
 		TelegramClientService.stopEventHandler(sessionId);
 
-		const serverName = process.env.SERVER_NAME ?? "";
 		const db = DatabaseClient.getInstance();
 
-		const sessionRecord = await TelegramClientService.findSessionRecord(sessionId);
-
-		const result = await db.execute((d) =>
-			d
-				.delete(telegramSessions)
+		const endedRows = await db.execute((database) =>
+			database
+				.update(telegramSessions)
+				.set({
+					status: SessionStatus.DISCONNECTING,
+					disconnect_reason: reason,
+				})
 				.where(
 					and(
 						eq(telegramSessions.session_id, sessionId),
-						eq(telegramSessions.server_name, serverName),
+						eq(telegramSessions.server_name, process.env.SERVER_NAME ?? ""),
+						eq(telegramSessions.status, SessionStatus.ACTIVE),
 					),
-				),
+				)
+				.returning({
+					id: telegramSessions.id,
+					telegram_user_id: telegramSessions.telegram_user_id,
+					callback_url: telegramSessions.callback_url,
+				}),
 		);
-
-		if (result.rowCount === 0) {
+		const endedRow = endedRows[0];
+		if (!endedRow) {
 			return false;
 		}
 
@@ -203,28 +213,72 @@ export class TelegramClientService implements TelegramClientInterface {
 				);
 			} catch (error) {
 				console.warn(
-					`[Session] Logout not confirmed for user ${sessionRecord?.telegram_user_id}: ${error instanceof Error ? error.message : error}`,
+					`[Session] Logout not confirmed for user ${endedRow.telegram_user_id}: ${error instanceof Error ? error.message : error}`,
 				);
 			}
 			pooledClient.destroy().catch((error) => {
 				console.error(
-					`[Session] Closing client failed for user ${sessionRecord?.telegram_user_id}: ${error instanceof Error ? error.message : error}`,
+					`[Session] Closing client failed for user ${endedRow.telegram_user_id}: ${error instanceof Error ? error.message : error}`,
 				);
 			});
 		}
 
-		if (sessionRecord?.callback_url) {
-			await SessionCallbackService.notify(
-				sessionRecord.callback_url,
-				"telegram_session_removed",
-				sessionId,
-				sessionRecord.telegram_user_id,
-				"removed",
-				reason,
+		await db.execute((database) =>
+			database.delete(messages).where(eq(messages.session_id, endedRow.id)),
+		);
+		await db.execute((database) =>
+			database
+				.delete(tenantMessageState)
+				.where(eq(tenantMessageState.session_id, endedRow.id)),
+		);
+
+		await TelegramClientService.notifySessionEnded(
+			sessionId,
+			endedRow.callback_url,
+			endedRow.telegram_user_id,
+			reason,
+		);
+
+		return true;
+	}
+
+	static async notifySessionEnded(
+		sessionId: string,
+		callbackUrl: string,
+		telegramUserId: string,
+		reason: SessionLifecycleReason,
+	): Promise<boolean> {
+		const userLoggedOut = reason === "logout";
+		const accepted = callbackUrl
+			? await SessionCallbackService.notify(
+					callbackUrl,
+					userLoggedOut ? "telegram_session_removed" : "telegram_session_disconnected",
+					sessionId,
+					telegramUserId,
+					userLoggedOut ? "removed" : "disconnected",
+					reason,
+				)
+			: true;
+
+		if (accepted) {
+			await DatabaseClient.getInstance().execute((database) =>
+				database
+					.update(telegramSessions)
+					.set({
+						status: SessionStatus.DISCONNECTED,
+						session_id: TelegramUtils.hashSession(sessionId),
+					})
+					.where(
+						and(
+							eq(telegramSessions.session_id, sessionId),
+							eq(telegramSessions.server_name, process.env.SERVER_NAME ?? ""),
+							eq(telegramSessions.status, SessionStatus.DISCONNECTING),
+						),
+					),
 			);
 		}
 
-		return true;
+		return accepted;
 	}
 
 	/**

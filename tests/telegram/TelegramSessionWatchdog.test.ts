@@ -1,20 +1,38 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Api } from "teleproto";
+import { PgDialect } from "drizzle-orm/pg-core";
+import { DrizzleQueryError } from "drizzle-orm";
+import type { SQL } from "drizzle-orm";
+import { inspect } from "node:util";
 
 vi.hoisted(() => {
 	process.env.SERVER_NAME = "test-server";
 });
 
 const sessionRows: Record<string, unknown>[] = [];
+const recordedConditions: SQL[] = [];
 let pendingLookupFailures = 0;
+let lookupFailure: Error = new Error("database unavailable");
 
 vi.mock("../../src/database/DatabaseClient", () => ({
 	DatabaseClient: {
 		getInstance: () => ({
-			execute: () => {
+			execute: (operation?: (database: unknown) => unknown) => {
+				const queryBuilder: Record<string, unknown> = {
+					select: () => queryBuilder,
+					from: () => queryBuilder,
+					limit: () => queryBuilder,
+					where: (condition: SQL) => {
+						recordedConditions.push(condition);
+						return queryBuilder;
+					},
+				};
+				try {
+					operation?.(queryBuilder);
+				} catch {}
 				if (pendingLookupFailures > 0) {
 					pendingLookupFailures--;
-					return Promise.reject(new Error("database unavailable"));
+					return Promise.reject(lookupFailure);
 				}
 				return Promise.resolve(sessionRows);
 			},
@@ -32,6 +50,7 @@ vi.mock("../../src/telegram/TelegramClientService", () => ({
 		getFromPool: vi.fn(),
 		isPooled: vi.fn(),
 		invalidate: vi.fn(),
+		notifySessionEnded: vi.fn(),
 		initialize: vi.fn(),
 		addToPool: vi.fn(),
 	},
@@ -118,7 +137,9 @@ function prepareWatchdogEnvironment(): void {
 	vi.clearAllMocks();
 	sessions.clear();
 	sessionRows.length = 0;
+	recordedConditions.length = 0;
 	pendingLookupFailures = 0;
+	lookupFailure = new Error("database unavailable");
 	vi.spyOn(console, "log").mockImplementation(() => {});
 	vi.spyOn(console, "error").mockImplementation(() => {});
 	vi.mocked(TelegramClientService.getPooledSessionIds).mockImplementation(() => [
@@ -130,6 +151,22 @@ function prepareWatchdogEnvironment(): void {
 	vi.mocked(TelegramClientService.isPooled).mockReturnValue(true);
 	notify.mockResolvedValue(true);
 	invalidate.mockResolvedValue(true);
+	vi.mocked(TelegramClientService.notifySessionEnded).mockResolvedValue(true);
+}
+
+function databaseFailure(sessionString: string): DrizzleQueryError {
+	return new DrizzleQueryError(
+		'update "telegram_sessions" set "status" = $1 where "session_id" = $2',
+		["disconnecting", sessionString],
+		new Error("connect ECONNREFUSED 10.0.0.1:5432"),
+	);
+}
+
+function everythingLogged(): string {
+	return inspect(
+		[console.log, console.warn, console.error].map((method) => vi.mocked(method).mock.calls),
+		{ depth: 8 },
+	);
 }
 
 describe("TelegramSessionWatchdog stalled sessions", () => {
@@ -162,18 +199,10 @@ describe("TelegramSessionWatchdog stalled sessions", () => {
 
 		await tickAfter(watchdog, 0);
 		await tickAfter(watchdog, 4);
-		expect(notify).not.toHaveBeenCalled();
+		expect(invalidate).not.toHaveBeenCalled();
 
 		await tickAfter(watchdog, 1);
 
-		expect(notify).toHaveBeenCalledWith(
-			"https://example.com/stalled",
-			"telegram_session_disconnected",
-			"stalled",
-			"user-stalled",
-			"disconnected",
-			"receiving_updates_stalled",
-		);
 		expect(invalidate).toHaveBeenCalledWith("stalled", "receiving_updates_stalled");
 	});
 
@@ -314,7 +343,6 @@ describe("TelegramSessionWatchdog stalled sessions", () => {
 		await tickAfter(watchdog, 5);
 
 		expect(session.catchUp).toHaveBeenCalledTimes(1);
-		expect(notify).toHaveBeenCalledTimes(1);
 		expect(invalidate).toHaveBeenCalledWith("hung", "receiving_updates_stalled");
 	});
 
@@ -342,14 +370,7 @@ describe("TelegramSessionWatchdog stalled sessions", () => {
 		pendingLookupFailures = 1;
 		await tickAfter(watchdog, 1);
 
-		expect(notify).toHaveBeenCalledWith(
-			"https://example.com/stalled",
-			"telegram_session_disconnected",
-			"stalled",
-			"user-stalled",
-			"disconnected",
-			"receiving_updates_stalled",
-		);
+		expect(invalidate).toHaveBeenCalledWith("stalled", "receiving_updates_stalled");
 	});
 
 	it("logs no catch-up line for a session that never falls behind", async () => {
@@ -408,20 +429,18 @@ describe("TelegramSessionWatchdog stalled sessions", () => {
 		await tickAfter(watchdog, 1);
 		await tickAfter(watchdog, 5);
 
-		expect(
-			logLinesContaining(warnSpy, "Disconnect callback not accepted for user=user-stalled"),
-		).toHaveLength(2);
+		expect(logLinesContaining(warnSpy, "stopped receiving updates")).toHaveLength(2);
 	});
 
-	it("sends the callback before logging out", async () => {
+	it("ends a stalled session through invalidate and sends no callback of its own", async () => {
 		addSession("stalled", 500, 100);
 
 		await tickAfter(watchdog, 0);
 		await tickAfter(watchdog, 5);
 
-		expect(notify.mock.invocationCallOrder[0]).toBeLessThan(
-			invalidate.mock.invocationCallOrder[0],
-		);
+		expect(invalidate).toHaveBeenCalledTimes(1);
+		expect(invalidate).toHaveBeenCalledWith("stalled", "receiving_updates_stalled");
+		expect(notify).not.toHaveBeenCalled();
 	});
 
 	it("logs the removal of a stalled session without a Telegram error", async () => {
@@ -438,21 +457,16 @@ describe("TelegramSessionWatchdog stalled sessions", () => {
 		);
 	});
 
-	it("keeps the session when the callback is not accepted", async () => {
+	it("ends a stalled session without waiting for Chat-X to accept a callback", async () => {
 		addSession("stalled", 500, 100);
 		notify.mockResolvedValue(false);
 
 		await tickAfter(watchdog, 0);
 		await tickAfter(watchdog, 5);
 
-		expect(notify).toHaveBeenCalledTimes(1);
-		expect(invalidate).not.toHaveBeenCalled();
-
-		notify.mockResolvedValue(true);
-		await tickAfter(watchdog, 1);
-
-		expect(notify).toHaveBeenCalledTimes(2);
+		expect(invalidate).toHaveBeenCalledTimes(1);
 		expect(invalidate).toHaveBeenCalledWith("stalled", "receiving_updates_stalled");
+		expect(notify).not.toHaveBeenCalled();
 	});
 
 	it("does nothing but log when most sessions are behind", async () => {
@@ -479,9 +493,6 @@ describe("TelegramSessionWatchdog stalled sessions", () => {
 		for (let minute = 0; minute < 6; minute++) await tickAfter(watchdog, 1);
 
 		expect(logLinesContaining(warnSpy, "stopped receiving updates")).toHaveLength(1);
-		expect(
-			logLinesContaining(warnSpy, "Disconnect callback not accepted for user=user-stalled"),
-		).toHaveLength(1);
 	});
 
 	it("logs when a tick overruns", async () => {
@@ -540,88 +551,39 @@ describe("TelegramSessionWatchdog existing behaviour", () => {
 		);
 	}
 
-	it("does not repeat the credential confirmation while the disconnect callback is not accepted", async () => {
+	it("ends a session with dead credentials once after one confirmation and sends no callback of its own", async () => {
 		failWithDeadCredentials(addSession("dead", 100, 100));
-		notify.mockResolvedValue(false);
 		const probeSession = spyOnProbes();
 
 		await runTickThroughCredentialRetries();
+
 		expect(probeSession).toHaveBeenCalledTimes(3);
-		probeSession.mockClear();
-		await runTick(watchdog);
-
-		expect(probeSession).toHaveBeenCalledTimes(1);
-		expect(authorizationCheckFailedCallbacks()).toHaveLength(2);
-		expect(invalidate).not.toHaveBeenCalled();
-
-		notify.mockResolvedValue(true);
-		await runTick(watchdog);
-
 		expect(invalidate).toHaveBeenCalledTimes(1);
 		expect(invalidate).toHaveBeenCalledWith("dead", "authorization_check_failed");
+		expect(authorizationCheckFailedCallbacks()).toHaveLength(0);
 	});
 
-	it("confirms the credentials again with retries when a session recovered in between", async () => {
+	it("keeps a session whose credential error clears on a confirmation retry and ends nothing", async () => {
 		const session = addSession("dead", 100, 100);
 		failWithDeadCredentials(session);
-		notify.mockResolvedValue(false);
-		const probeSession = spyOnProbes();
 
-		await runTickThroughCredentialRetries();
+		const tick = runTick(watchdog);
+		await vi.advanceTimersByTimeAsync(4_000);
 		session.probeError = undefined;
-		await runTick(watchdog);
+		await vi.advanceTimersByTimeAsync(16_000);
+		await tick;
 
-		expect(authorizationCheckFailedCallbacks()).toHaveLength(1);
 		expect(invalidate).not.toHaveBeenCalled();
-
-		failWithDeadCredentials(session);
-		probeSession.mockClear();
-		await runTickThroughCredentialRetries();
-
-		expect(probeSession).toHaveBeenCalledTimes(3);
-		expect(authorizationCheckFailedCallbacks()).toHaveLength(2);
-		expect(invalidate).not.toHaveBeenCalled();
+		expect(notify).not.toHaveBeenCalled();
 	});
 
-	it("confirms the credentials again with retries when a probe failed for another reason in between", async () => {
-		const session = addSession("dead", 100, 100);
-		failWithDeadCredentials(session);
-		notify.mockResolvedValue(false);
-		const probeSession = spyOnProbes();
-
-		await runTickThroughCredentialRetries();
-		session.probeError = new Error("authorization probe timed out");
-		await runTick(watchdog);
-
-		expect(authorizationCheckFailedCallbacks()).toHaveLength(1);
-		expect(invalidate).not.toHaveBeenCalled();
-
-		failWithDeadCredentials(session);
-		probeSession.mockClear();
-		await runTickThroughCredentialRetries();
-
-		expect(probeSession).toHaveBeenCalledTimes(3);
-		expect(authorizationCheckFailedCallbacks()).toHaveLength(2);
-		expect(invalidate).not.toHaveBeenCalled();
-	});
-
-	it("tells Chat-X a session with dead credentials is disconnected before revoking it", async () => {
+	it("ends a session with dead credentials through invalidate and sends no callback of its own", async () => {
 		failWithDeadCredentials(addSession("dead", 100, 100));
 
 		await runTickThroughCredentialRetries();
 
-		expect(notify).toHaveBeenCalledWith(
-			"https://example.com/dead",
-			"telegram_session_disconnected",
-			"dead",
-			"user-dead",
-			"disconnected",
-			"authorization_check_failed",
-		);
 		expect(invalidate).toHaveBeenCalledWith("dead", "authorization_check_failed");
-		expect(notify.mock.invocationCallOrder[0]).toBeLessThan(
-			invalidate.mock.invocationCallOrder[0],
-		);
+		expect(notify).not.toHaveBeenCalled();
 	});
 
 	it("logs one removal line with the row id, the Telegram user, the reason and the Telegram error, never the session string", async () => {
@@ -660,65 +622,137 @@ describe("TelegramSessionWatchdog existing behaviour", () => {
 			addSession("missing", 100, 100);
 		});
 
-		it("tells Chat-X it is disconnected before revoking it when its credentials are dead", async () => {
+		it("ends it through invalidate and sends no disconnect callback of its own when its credentials are dead", async () => {
 			await runTickThroughCredentialRetries();
 
-			expect(notify).toHaveBeenCalledWith(
-				"https://example.com/missing",
-				"telegram_session_disconnected",
-				"missing",
-				"user-missing",
-				"disconnected",
-				"authorization_check_failed",
-			);
-			expect(invalidate).toHaveBeenCalledWith("missing", "authorization_check_failed");
-			const disconnectedCallIndex = notify.mock.calls.findIndex(
-				([, , , , , reason]) => reason === "authorization_check_failed",
-			);
-			expect(notify.mock.invocationCallOrder[disconnectedCallIndex]).toBeLessThan(
-				invalidate.mock.invocationCallOrder[0],
-			);
-		});
-
-		it("keeps it and sends the reconnecting callback once while the disconnect callback is not accepted", async () => {
-			notify.mockResolvedValue(false);
-
-			await runTickThroughCredentialRetries();
-			await runTickThroughCredentialRetries();
-
-			expect(invalidate).not.toHaveBeenCalled();
-			expect(
-				notify.mock.calls.filter(([, , , , , reason]) => reason === "reconnecting"),
-			).toHaveLength(1);
-		});
-
-		it("does not connect again while the disconnect callback is not accepted and logs the first Telegram error when it is removed", async () => {
-			const logSpy = vi.spyOn(console, "log");
-			notify.mockResolvedValue(false);
-
-			await runTickThroughCredentialRetries();
-			expect(TelegramClientService.initialize).toHaveBeenCalledTimes(3);
-			vi.mocked(TelegramClientService.initialize).mockClear();
-			vi.mocked(TelegramClientService.initialize).mockRejectedValue(
-				Object.assign(new Error("SECOND_TICK_ERROR"), { code: 401 }),
-			);
-			await runTick(watchdog);
-
-			expect(TelegramClientService.initialize).not.toHaveBeenCalled();
-			expect(authorizationCheckFailedCallbacks()).toHaveLength(2);
-			expect(invalidate).not.toHaveBeenCalled();
-
-			notify.mockResolvedValue(true);
-			await runTick(watchdog);
-
-			expect(TelegramClientService.initialize).not.toHaveBeenCalled();
 			expect(invalidate).toHaveBeenCalledTimes(1);
+			expect(invalidate).toHaveBeenCalledWith("missing", "authorization_check_failed");
+			expect(authorizationCheckFailedCallbacks()).toHaveLength(0);
+		});
+
+		it("logs the first Telegram error when it is removed", async () => {
+			const logSpy = vi.spyOn(console, "log");
+
+			await runTickThroughCredentialRetries();
+
+			expect(TelegramClientService.initialize).toHaveBeenCalledTimes(3);
 			const removalLines = logLinesContaining(logSpy, "removed reason=");
 			expect(removalLines).toHaveLength(1);
 			expect(removalLines[0][0]).toBe(
 				"[Watchdog] Session id=1 user=user-missing removed reason=authorization_check_failed error=AUTH_KEY_UNREGISTERED",
 			);
 		});
+	});
+
+	describe("a session missing from the pool that fails to reconnect for a reason other than its credentials", () => {
+		beforeEach(() => {
+			vi.mocked(TelegramClientService.getPooledSessionIds).mockReturnValue([]);
+			vi.mocked(TelegramClientService.isPooled).mockReturnValue(false);
+			vi.mocked(TelegramClientService.initialize).mockRejectedValue(new Error("network down"));
+			addSession("missing", 100, 100);
+		});
+
+		function lifecycleReasons(): string[] {
+			return notify.mock.calls.map(([, , , , , reason]) => String(reason));
+		}
+
+		it("tells Chat-X it is reconnecting and then that the reconnect failed, and keeps the session", async () => {
+			await runTick(watchdog);
+
+			expect(lifecycleReasons()).toEqual(["reconnecting", "reconnect_failed"]);
+			expect(invalidate).not.toHaveBeenCalled();
+		});
+
+		it("repeats the same two callbacks on the next tick", async () => {
+			await runTick(watchdog);
+			await runTick(watchdog);
+
+			expect(lifecycleReasons()).toEqual([
+				"reconnecting",
+				"reconnect_failed",
+				"reconnecting",
+				"reconnect_failed",
+			]);
+			expect(invalidate).not.toHaveBeenCalled();
+		});
+	});
+
+	describe("a session row that is disconnecting", () => {
+		beforeEach(() => {
+			vi.mocked(TelegramClientService.getPooledSessionIds).mockReturnValue([]);
+			vi.mocked(TelegramClientService.isPooled).mockReturnValue(false);
+			vi.mocked(TelegramClientService.initialize).mockResolvedValue({} as never);
+			addSession("ended", 100, 100);
+			sessionRows[0].status = "disconnecting";
+			sessionRows[0].disconnect_reason = "SESSION_REVOKED";
+		});
+
+		it("has its end notice sent again on the next tick without reconnecting it", async () => {
+			await runTick(watchdog);
+
+			expect(TelegramClientService.notifySessionEnded).toHaveBeenCalledTimes(1);
+			expect(TelegramClientService.notifySessionEnded).toHaveBeenCalledWith(
+				"ended",
+				"https://example.com/ended",
+				"user-ended",
+				"SESSION_REVOKED",
+			);
+			expect(TelegramClientService.initialize).not.toHaveBeenCalled();
+			expect(notify).not.toHaveBeenCalled();
+			expect(invalidate).not.toHaveBeenCalled();
+		});
+
+		it("is not sent again once the row is disconnected", async () => {
+			await runTick(watchdog);
+			sessionRows[0].status = "disconnected";
+			await runTick(watchdog);
+
+			expect(TelegramClientService.notifySessionEnded).toHaveBeenCalledTimes(1);
+		});
+	});
+
+	it("does not send an end notice for an old active session row without a reason that is missing from the pool", async () => {
+		vi.mocked(TelegramClientService.getPooledSessionIds).mockReturnValue([]);
+		vi.mocked(TelegramClientService.isPooled).mockReturnValue(false);
+		vi.mocked(TelegramClientService.initialize).mockResolvedValue({} as never);
+		addSession("missing", 100, 100);
+		sessionRows[0].disconnect_reason = null;
+
+		await runTick(watchdog);
+
+		expect(TelegramClientService.notifySessionEnded).not.toHaveBeenCalled();
+		expect(TelegramClientService.initialize).toHaveBeenCalledWith("missing");
+	});
+
+	it("reads active and disconnecting rows of this server in the one tick query", async () => {
+		addSession("healthy", 100, 100);
+
+		await runTick(watchdog);
+
+		const tickQueries = recordedConditions
+			.map((condition) => new PgDialect().sqlToQuery(condition))
+			.filter((query) => query.sql.includes('"server_name"') && !query.sql.includes('"session_id"'));
+		expect(tickQueries).toHaveLength(1);
+		expect(tickQueries[0].sql).toContain('"status" in (');
+		expect(tickQueries[0].params).toEqual(
+			expect.arrayContaining(["active", "disconnecting", "test-server"]),
+		);
+	});
+
+	it("looks a stalled session up only among active rows", async () => {
+		addSession("stalled", 500, 100);
+
+		await tickAfter(watchdog, 0);
+		await tickAfter(watchdog, 5);
+
+		const sessionLookups = recordedConditions
+			.map((condition) => new PgDialect().sqlToQuery(condition))
+			.filter((query) => query.sql.includes('"session_id" ='));
+		expect(sessionLookups.length).toBeGreaterThan(0);
+		for (const lookup of sessionLookups) {
+			expect(lookup.sql).toContain('"status" =');
+			expect(lookup.params).toContain("active");
+		}
 	});
 
 	it("skips eviction when most sessions fail the probe", async () => {
@@ -796,24 +830,14 @@ describe("TelegramSessionWatchdog failed authorization checks", () => {
 		expect(invalidate).not.toHaveBeenCalled();
 	});
 
-	it("sends the callback then revokes when the checks failed for three minutes", async () => {
+	it("ends the session through invalidate when the checks failed for three minutes, sending no callback of its own", async () => {
 		addFlakySession("flaky");
 
 		await failChecksEvery(10, 19);
 
-		expect(notify).toHaveBeenCalledTimes(1);
-		expect(notify).toHaveBeenCalledWith(
-			"https://example.com/flaky",
-			"telegram_session_disconnected",
-			"flaky",
-			"user-flaky",
-			"disconnected",
-			"authorization_check_failed",
-		);
+		expect(invalidate).toHaveBeenCalledTimes(1);
 		expect(invalidate).toHaveBeenCalledWith("flaky", "authorization_check_failed");
-		expect(notify.mock.invocationCallOrder[0]).toBeLessThan(
-			invalidate.mock.invocationCallOrder[0],
-		);
+		expect(notify).not.toHaveBeenCalled();
 	});
 
 	it("waits for three minutes after the first failed check when checks come every minute", async () => {
@@ -1020,21 +1044,6 @@ describe("TelegramSessionWatchdog failed authorization checks", () => {
 		);
 	});
 
-	it("keeps the session at the threshold when the callback is not accepted", async () => {
-		addFlakySession("flaky");
-		notify.mockResolvedValue(false);
-
-		await failChecksEvery(60, 5);
-
-		expect(notify).toHaveBeenCalledTimes(2);
-		expect(invalidate).not.toHaveBeenCalled();
-
-		notify.mockResolvedValue(true);
-		await failChecksEvery(60, 1);
-
-		expect(invalidate).toHaveBeenCalledWith("flaky", "authorization_check_failed");
-	});
-
 	it("logs the failed checks at most once per ten minutes", async () => {
 		addFlakySession("flaky");
 		await failChecksEvery(10, 18);
@@ -1044,5 +1053,47 @@ describe("TelegramSessionWatchdog failed authorization checks", () => {
 		expect(lines[0][0]).toBe(
 			"[Watchdog] Session authorization check failed (failed checks: 1, failing for 0s)",
 		);
+	});
+});
+
+describe("TelegramSessionWatchdog tick errors", () => {
+	let watchdog: TelegramSessionWatchdog;
+	const sessionString = "secret-session-string-4c8e";
+
+	beforeEach(() => {
+		prepareWatchdogEnvironment();
+		watchdog = new TelegramSessionWatchdog();
+		vi.spyOn(console, "warn").mockImplementation(() => {});
+	});
+
+	afterEach(() => {
+		watchdog.stop();
+		vi.useRealTimers();
+		vi.restoreAllMocks();
+	});
+
+	it("never carries the session string when a tick fails because ending a stalled session fails in the database", async () => {
+		addSession(sessionString, 500, 100);
+		sessionRows[0].telegram_user_id = "777";
+		invalidate.mockRejectedValue(databaseFailure(sessionString));
+		watchdog.start();
+
+		await vi.advanceTimersByTimeAsync(7 * 60_000);
+
+		expect(invalidate).toHaveBeenCalled();
+		expect(everythingLogged()).not.toContain(sessionString);
+		expect(everythingLogged()).toContain("connect ECONNREFUSED");
+	});
+
+	it("never carries the session string when the lookup for the catch-up log line fails in the database", async () => {
+		addSession(sessionString, 500, 100);
+		sessionRows[0].telegram_user_id = "777";
+		lookupFailure = databaseFailure(sessionString);
+		pendingLookupFailures = 1;
+
+		await tickAfter(watchdog, 0);
+
+		expect(everythingLogged()).not.toContain(sessionString);
+		expect(everythingLogged()).toContain("connect ECONNREFUSED");
 	});
 });

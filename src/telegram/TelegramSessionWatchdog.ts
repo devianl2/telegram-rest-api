@@ -1,5 +1,5 @@
 import { Api } from "teleproto";
-import { eq, and } from "drizzle-orm";
+import { eq, and, inArray } from "drizzle-orm";
 import { TelegramClientService } from "./TelegramClientService";
 import { TelegramUtils } from "./TelegramUtils";
 import { DatabaseClient } from "../database/DatabaseClient";
@@ -15,6 +15,8 @@ interface TelegramSessionRecord {
 	session_id: string;
 	telegram_user_id: string;
 	callback_url: string;
+	status: string;
+	disconnect_reason: string | null;
 }
 
 /**
@@ -25,7 +27,7 @@ interface TelegramSessionRecord {
  *
  * 1. **Stale pool entry** — a session is pooled but the user has logged out
  *    (e.g. revoked from another device). The client is destroyed, removed from
- *    the pool, and the database record is marked as revoked.
+ *    the pool, and the database record is marked as disconnecting.
  *
  * 2. **Stalled session** — a session is pooled and authorized, but its update
  *    position stays behind the server for several minutes. It is disconnected
@@ -35,8 +37,8 @@ interface TelegramSessionRecord {
  * 3. **Dead session** — a session is active in the database but absent from
  *    the pool (e.g. the process crashed and restarted without a full restore,
  *    or the connection dropped silently). The session is re-initialized and
- *    added back to the pool automatically, unless its credential error is
- *    already confirmed: then only its disconnect callback is sent again
+ *    added back to the pool automatically. A session already marked
+ *    disconnecting is not re-initialized: only its end callback is sent again
  *    until Chat-X accepts it.
  *
  * The check interval is controlled by `WATCHDOG_INTERVAL_SECONDS` in the
@@ -60,9 +62,10 @@ const PROBE_TIMEOUT_MS = 15_000;
  * key) are definitive verdicts from Telegram, so they get a short bounded
  * confirmation — at most {@link CREDENTIAL_MAX_RETRIES} retries spaced
  * {@link CREDENTIAL_RETRY_DELAY_MS} apart — after which the session is
- * reported to Chat-X as disconnected and, once that callback is accepted,
- * invalidated. Until it is accepted the session stays and only the callback
- * is sent again on the next tick; the confirmation is not repeated.
+ * ended through {@link TelegramClientService.invalidate}, which marks the
+ * session disconnecting first and then tells Chat-X. Until Chat-X accepts,
+ * only the callback is sent again on the next tick; the confirmation is not
+ * repeated.
  */
 const CREDENTIAL_MAX_RETRIES = 2;
 const CREDENTIAL_RETRY_DELAY_MS = 5_000;
@@ -87,8 +90,6 @@ export class TelegramSessionWatchdog {
 	private readonly serverPositions = new Map<string, number>();
 
 	private readonly probeErrors = new Map<string, unknown>();
-
-	private readonly confirmedCredentialErrors = new Map<string, unknown>();
 
 	private readonly stallTrackers = new Map<
 		string,
@@ -129,7 +130,9 @@ export class TelegramSessionWatchdog {
 
 		this.timer = setInterval(() => {
 			this.tick().catch((error) => {
-				console.error("[Watchdog] Unhandled error during tick:", error);
+				console.error(
+					`[Watchdog] Unhandled error during tick: ${TelegramUtils.loggableErrorMessage(error)}`,
+				);
 			});
 		}, intervalSec * 1000);
 
@@ -275,25 +278,21 @@ export class TelegramSessionWatchdog {
 		// Credential errors are a definitive verdict from Telegram (the network
 		// round-trip itself succeeded), so they are exempt from the
 		// network-outage circuit breaker and the slow failure-run
-		// tracking below. Confirm with a short bounded retry, then revoke once
-		// Chat-X accepts the disconnect callback. Without the confirmation a
+		// tracking below. Confirm with a short bounded retry, then end the
+		// session, which tells Chat-X. Without the confirmation a
 		// mass logout would trip the breaker and loop forever.
 		for (const [sessionId, outcome] of [...results]) {
-			if (outcome !== "credential_error") {
-				this.confirmedCredentialErrors.delete(sessionId);
-				continue;
-			}
+			if (outcome !== "credential_error") continue;
 			results.delete(sessionId);
 
 			const client = TelegramClientService.getFromPool(sessionId);
 			if (!client) continue;
 
-			const confirmed = this.confirmedCredentialErrors.has(sessionId)
-				? "credential_error"
-				: await this.reprobeWithRetries(sessionId, client);
+			const confirmed = await this.reprobeWithRetries(sessionId, client);
 			if (confirmed === "credential_error") {
-				const revoked = await this.revokeUnauthorizedSession(sessionId);
-				this.recordCredentialRevokeOutcome(sessionId, revoked, this.probeErrors.get(sessionId));
+				await this.revokeUnauthorizedSession(sessionId);
+				this.failureRuns.delete(sessionId);
+				this.lastEmittedReason.delete(sessionId);
 			} else if (confirmed === "authorized") {
 				this.failureRuns.delete(sessionId);
 				this.lastEmittedReason.delete(sessionId);
@@ -432,7 +431,7 @@ export class TelegramSessionWatchdog {
 					const behindInfo = await this.resolveSessionInfo(sessionId).catch(
 							(error) => {
 								console.warn(
-									`[Watchdog] Session lookup for the catch-up log line failed: ${error instanceof Error ? error.message : error}`,
+									`[Watchdog] Session lookup for the catch-up log line failed: ${TelegramUtils.loggableErrorMessage(error)}`,
 								);
 								return null;
 							},
@@ -500,20 +499,6 @@ export class TelegramSessionWatchdog {
 		}
 	}
 
-	private recordCredentialRevokeOutcome(
-		sessionId: string,
-		revoked: boolean,
-		telegramError: unknown,
-	): void {
-		if (revoked) {
-			this.failureRuns.delete(sessionId);
-			this.lastEmittedReason.delete(sessionId);
-			this.confirmedCredentialErrors.delete(sessionId);
-		} else {
-			this.confirmedCredentialErrors.set(sessionId, telegramError);
-		}
-	}
-
 	private async revokeUnauthorizedSession(sessionId: string): Promise<boolean> {
 		const info = await this.resolveSessionInfo(sessionId);
 		if (!info) {
@@ -534,25 +519,6 @@ export class TelegramSessionWatchdog {
 		reason: SessionLifecycleReason,
 		telegramError?: unknown,
 	): Promise<boolean> {
-		const accepted = await SessionCallbackService.notify(
-			info.callback_url,
-			"telegram_session_disconnected",
-			sessionId,
-			info.telegram_user_id,
-			"disconnected",
-			reason,
-		);
-
-		if (!accepted) {
-			this.logAtMostEvery(
-				`callback-not-accepted:${sessionId}`,
-				REPEATED_LOG_INTERVAL_MS,
-				"warn",
-				`[Watchdog] Disconnect callback not accepted for user=${info.telegram_user_id} — retrying next tick`,
-			);
-			return false;
-		}
-
 		const removed = await TelegramClientService.invalidate(sessionId, reason);
 		if (removed) {
 			console.log(
@@ -582,10 +548,10 @@ export class TelegramSessionWatchdog {
 	/**
 	 * Scenario 3: Database has an active session that is not in the pool.
 	 *
-	 * Queries the database for all active sessions belonging to this server
-	 * and re-initializes any that are missing from the pool, except a session
-	 * with an already confirmed credential error, which only gets its
-	 * disconnect callback sent again until Chat-X accepts it.
+	 * Queries the database for the active and disconnecting sessions belonging
+	 * to this server. Active ones missing from the pool are re-initialized; a
+	 * disconnecting one only gets its end callback sent again until Chat-X
+	 * accepts it.
 	 */
 	private async reviveDeadSessions(): Promise<void> {
 		const serverName = process.env.SERVER_NAME ?? "";
@@ -602,11 +568,16 @@ export class TelegramSessionWatchdog {
 							session_id: telegramSessions.session_id,
 							telegram_user_id: telegramSessions.telegram_user_id,
 							callback_url: telegramSessions.callback_url,
+							status: telegramSessions.status,
+							disconnect_reason: telegramSessions.disconnect_reason,
 						})
 						.from(telegramSessions)
 						.where(
 							and(
-								eq(telegramSessions.status, SessionStatus.ACTIVE),
+								inArray(telegramSessions.status, [
+									SessionStatus.ACTIVE,
+									SessionStatus.DISCONNECTING,
+								]),
 								eq(telegramSessions.server_name, serverName),
 							),
 						),
@@ -617,19 +588,17 @@ export class TelegramSessionWatchdog {
 		}
 
 		for (const session of activeSessions) {
-			if (TelegramClientService.isPooled(session.session_id)) continue;
-
-			if (this.confirmedCredentialErrors.has(session.session_id)) {
-				const confirmedError = this.confirmedCredentialErrors.get(session.session_id);
-				const revoked = await this.disconnectThenRevoke(
+			if (session.status === SessionStatus.DISCONNECTING) {
+				await TelegramClientService.notifySessionEnded(
 					session.session_id,
-					session,
-					"authorization_check_failed",
-					confirmedError,
+					session.callback_url,
+					session.telegram_user_id,
+					session.disconnect_reason as SessionLifecycleReason,
 				);
-				this.recordCredentialRevokeOutcome(session.session_id, revoked, confirmedError);
 				continue;
 			}
+
+			if (TelegramClientService.isPooled(session.session_id)) continue;
 
 			console.log(
 				`[Watchdog] Session id=${session.id} is active in DB but not pooled — Reconnecting`,
@@ -670,18 +639,16 @@ export class TelegramSessionWatchdog {
 				);
 
 				// Credential errors survived the bounded retries above — the
-				// session is dead for good. Tell Chat-X it is disconnected, and
-				// only once that callback is accepted remove the session (the
-				// ACTIVE database row, so the revive loop stops picking it up).
-				// Otherwise keep it and try again next tick.
+				// session is dead for good. End it: its row leaves ACTIVE first,
+				// so the revive loop stops picking it up, and Chat-X is told.
 				if (TelegramUtils.isCredentialError(error)) {
-					const revoked = await this.disconnectThenRevoke(
+					await this.disconnectThenRevoke(
 						session.session_id,
 						session,
 						"authorization_check_failed",
 						error,
 					);
-					this.recordCredentialRevokeOutcome(session.session_id, revoked, error);
+					this.lastEmittedReason.delete(session.session_id);
 					continue;
 				}
 
@@ -754,6 +721,7 @@ export class TelegramSessionWatchdog {
 							telegramSessions.server_name,
 							process.env.SERVER_NAME ?? "",
 						),
+						eq(telegramSessions.status, SessionStatus.ACTIVE),
 					),
 				)
 				.limit(1),

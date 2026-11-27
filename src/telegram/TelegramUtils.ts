@@ -96,6 +96,11 @@ async function buildMentionEntity(
 }
 
 export class TelegramUtils {
+	static loggableErrorMessage(error: unknown): string {
+		if (error instanceof Error && error.cause instanceof Error) return error.cause.message;
+		return error instanceof Error ? error.message : "unknown error";
+	}
+
 	static hashSession(sessionId: string): string {
 		return createHash("sha256").update(sessionId, "utf8").digest("hex");
 	}

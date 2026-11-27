@@ -1,0 +1,54 @@
+import Fastify, { FastifyInstance } from "fastify";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { PgDialect } from "drizzle-orm/pg-core";
+import type { SQL } from "drizzle-orm";
+import { ServerRoute } from "../../src/routes/servers/ServerRoute";
+import { DatabaseClient } from "../../src/database/DatabaseClient";
+
+describe("GET /server/GetStatistics", () => {
+	const originalServerName = process.env.SERVER_NAME;
+	const originalApiKey = process.env.APPLICATION_API_KEY;
+	let app: FastifyInstance;
+	let countCondition: SQL | undefined;
+
+	beforeEach(async () => {
+		process.env.SERVER_NAME = "server-a";
+		process.env.APPLICATION_API_KEY = "test-key";
+		countCondition = undefined;
+		const queryBuilder = {
+			select: () => queryBuilder,
+			from: () => queryBuilder,
+			where: (condition: SQL) => {
+				countCondition = condition;
+				return Promise.resolve([{ count: 3 }]);
+			},
+		};
+		vi.spyOn(DatabaseClient, "getInstance").mockReturnValue({
+			execute: (operation: (database: unknown) => unknown) => operation(queryBuilder),
+		} as unknown as DatabaseClient);
+		app = Fastify();
+		await new ServerRoute().register(app);
+	});
+
+	afterEach(async () => {
+		await app.close();
+		vi.restoreAllMocks();
+		if (originalServerName === undefined) delete process.env.SERVER_NAME;
+		else process.env.SERVER_NAME = originalServerName;
+		if (originalApiKey === undefined) delete process.env.APPLICATION_API_KEY;
+		else process.env.APPLICATION_API_KEY = originalApiKey;
+	});
+
+	it("counts only the active sessions of this server", async () => {
+		const response = await app.inject({
+			method: "GET",
+			url: "/server/GetStatistics",
+			headers: { "api-key": "test-key" },
+		});
+
+		expect(response.statusCode).toBe(200);
+		const query = new PgDialect().sqlToQuery(countCondition!);
+		expect(query.sql).toContain('"status" =');
+		expect(query.params).toEqual(["active", "server-a"]);
+	});
+});

@@ -156,3 +156,26 @@ describe("TelegramUtils.hashSession", () => {
 		);
 	});
 });
+
+describe("TelegramUtils.loggableErrorMessage", () => {
+	it("returns the message of the cause when the error has one, so a database error never shows its parameters", () => {
+		const error = new Error("Failed query: ... params: secret-session-string", {
+			cause: new Error("connect ECONNREFUSED 10.0.0.1:5432"),
+		});
+
+		expect(TelegramUtils.loggableErrorMessage(error)).toBe("connect ECONNREFUSED 10.0.0.1:5432");
+	});
+
+	it("returns the own message of an error without a cause, such as a Telegram error", () => {
+		const error = Object.assign(new Error("RPCError 401: SESSION_REVOKED"), { errorMessage: "SESSION_REVOKED" });
+
+		expect(TelegramUtils.loggableErrorMessage(error)).toBe("RPCError 401: SESSION_REVOKED");
+	});
+
+	it.each([undefined, null, "text", 42, { message: "not an Error" }])(
+		"returns a fixed text for %j that is not an Error",
+		(input) => {
+			expect(TelegramUtils.loggableErrorMessage(input)).toBe("unknown error");
+		},
+	);
+});

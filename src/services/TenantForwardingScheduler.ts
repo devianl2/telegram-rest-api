@@ -2,6 +2,7 @@ import { eq, and, notInArray } from "drizzle-orm";
 import { DatabaseClient } from "../database/DatabaseClient";
 import { DeliveryDispatcher } from "./DeliveryDispatcher";
 import { messages, telegramSessions } from "../database/schema";
+import { SessionStatus } from "../database/constants/SessionStatus";
 
 const FORWARDING_INTERVAL_MS = parseInt(
 	process.env.FORWARDING_INTERVAL_MS ?? "30000",
@@ -71,6 +72,7 @@ export class TenantForwardingScheduler {
 								"delivery_failed",
 							]),
 							eq(telegramSessions.server_name, SERVER_NAME),
+							eq(telegramSessions.status, SessionStatus.ACTIVE),
 						),
 					),
 			);
