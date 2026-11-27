@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createHash } from "node:crypto";
 import bigInt from "big-integer";
-import { Api, TelegramClient } from "teleproto";
+import { Api, errors, TelegramClient } from "teleproto";
 import { TelegramUtils } from "../../src/telegram/TelegramUtils";
 
 function makeClient(): TelegramClient {
@@ -255,6 +255,34 @@ describe("TelegramUtils.classifySessionError", () => {
 		"returns null for %j that is not a Telegram error",
 		(input) => {
 			expect(TelegramUtils.classifySessionError(input)).toBeNull();
+		},
+	);
+});
+
+describe("TelegramUtils.floodWaitSeconds", () => {
+	it("returns the seconds of a FloodWaitError", () => {
+		const error = new errors.FloodWaitError({ request: new Api.updates.GetState(), capture: 200 });
+
+		expect(TelegramUtils.floodWaitSeconds(error)).toBe(200);
+	});
+
+	it("returns null for a 420 error that is not a FloodWaitError", () => {
+		const error = Object.assign(new Error("RPCError 420: FLOOD_WAIT_200"), {
+			errorMessage: "FLOOD_WAIT_200",
+			code: 420,
+		});
+
+		expect(TelegramUtils.floodWaitSeconds(error)).toBeNull();
+	});
+
+	it("returns null for a plain Error", () => {
+		expect(TelegramUtils.floodWaitSeconds(new Error("plain"))).toBeNull();
+	});
+
+	it.each([undefined, null, "FLOOD_WAIT_200", 200, { seconds: 200 }])(
+		"returns null for %j that is not an Error",
+		(input) => {
+			expect(TelegramUtils.floodWaitSeconds(input)).toBeNull();
 		},
 	);
 });

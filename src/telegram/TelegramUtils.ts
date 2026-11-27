@@ -1,4 +1,4 @@
-import { Api, TelegramClient, utils } from "teleproto";
+import { Api, TelegramClient, errors, utils } from "teleproto";
 import { CustomFile } from "teleproto/client/uploads";
 import { strippedPhotoToJpg } from "teleproto/Utils";
 import bigInt from "big-integer";
@@ -101,6 +101,10 @@ export class TelegramUtils {
 	static loggableErrorMessage(error: unknown): string {
 		if (error instanceof Error && error.cause instanceof Error) return error.cause.message;
 		return error instanceof Error ? error.message : "unknown error";
+	}
+
+	static floodWaitSeconds(error: unknown): number | null {
+		return error instanceof errors.FloodWaitError ? error.seconds : null;
 	}
 
 	static classifySessionError(error: unknown): SessionProblemKind | null {

@@ -1,7 +1,7 @@
 import bigInt from "big-integer";
 import Fastify from "fastify";
 import { createHash } from "node:crypto";
-import { Api, TelegramClient } from "teleproto";
+import { Api, errors, TelegramClient } from "teleproto";
 import { LogLevel } from "teleproto/extensions/Logger";
 import { StringSession } from "teleproto/sessions";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -1235,6 +1235,80 @@ describe("session problems found on an API call", () => {
 
 		expect(unhandled).not.toHaveBeenCalled();
 		process.off("unhandledRejection", unhandled);
+		handler.stop();
+	});
+
+	function floodWait(seconds: number): Error {
+		return new errors.FloodWaitError({ request: sendMessageRequest(), capture: seconds });
+	}
+
+	function rateLimitLines(warnSpy: ReturnType<typeof vi.spyOn>): string[] {
+		return warnSpy.mock.calls.map(([line]) => String(line)).filter((line) => line.includes("Rate limited"));
+	}
+
+	it("logs one line with the user, the request and the seconds when a call is rate limited, and hands the caller the same rejection", async () => {
+		const error = floodWait(200);
+		const { client, handler, reportSessionProblem } = await startReportingHandler(() => Promise.reject(error));
+		const warnSpy = vi.spyOn(console, "warn");
+
+		const rejection = await client.invoke(sendMessageRequest()).catch((caught: unknown) => caught);
+		await vi.advanceTimersByTimeAsync(0);
+
+		expect(rejection).toBe(error);
+		expect(rateLimitLines(warnSpy)).toEqual([
+			"[EventHandler] Rate limited user=7920216818 request=messages.SendMessage seconds=200",
+		]);
+		expect(JSON.stringify(warnSpy.mock.calls)).not.toContain("session-1");
+		expect(reportSessionProblem).not.toHaveBeenCalled();
+		handler.stop();
+	});
+
+	it("logs a line for each rate limited call", async () => {
+		const { client, handler } = await startReportingHandler(() => Promise.reject(floodWait(90)));
+		const warnSpy = vi.spyOn(console, "warn");
+
+		await client.invoke(sendMessageRequest()).catch(() => {});
+		await client.invoke(sendMessageRequest()).catch(() => {});
+		await vi.advanceTimersByTimeAsync(0);
+
+		expect(rateLimitLines(warnSpy)).toHaveLength(2);
+		handler.stop();
+	});
+
+	it("logs no rate limit line for a call sent to another data center", async () => {
+		const { client, handler } = await startReportingHandler(() => Promise.reject(floodWait(200)));
+		const warnSpy = vi.spyOn(console, "warn");
+
+		await client.invoke(sendMessageRequest(), 2).catch(() => {});
+		await vi.advanceTimersByTimeAsync(0);
+
+		expect(rateLimitLines(warnSpy)).toHaveLength(0);
+		handler.stop();
+	});
+
+	it("logs no rate limit line for an error that is not a rate limit", async () => {
+		const { client, handler } = await startReportingHandler(() =>
+			Promise.reject(telegramError("PEER_ID_INVALID", 400)),
+		);
+		const warnSpy = vi.spyOn(console, "warn");
+
+		await client.invoke(sendMessageRequest()).catch(() => {});
+		await vi.advanceTimersByTimeAsync(0);
+
+		expect(rateLimitLines(warnSpy)).toHaveLength(0);
+		handler.stop();
+	});
+
+	it("logs no rate limit line for a 420 error that is not a FloodWaitError", async () => {
+		const { client, handler } = await startReportingHandler(() =>
+			Promise.reject(telegramError("FLOOD_WAIT_200", 420)),
+		);
+		const warnSpy = vi.spyOn(console, "warn");
+
+		await client.invoke(sendMessageRequest()).catch(() => {});
+		await vi.advanceTimersByTimeAsync(0);
+
+		expect(rateLimitLines(warnSpy)).toHaveLength(0);
 		handler.stop();
 	});
 

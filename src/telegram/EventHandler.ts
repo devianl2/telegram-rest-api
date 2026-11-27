@@ -243,6 +243,14 @@ export class EventHandler {
 	}
 
 	private reportInvokeError(request: Api.AnyRequest, error: unknown): void {
+		const floodSeconds = TelegramUtils.floodWaitSeconds(error);
+		if (floodSeconds !== null) {
+			console.warn(
+				`[EventHandler] Rate limited user=${this.telegramUserId} request=${request.className} seconds=${floodSeconds}`,
+			);
+			return;
+		}
+
 		if (request instanceof Api.updates.GetState) return;
 
 		const kind = TelegramUtils.classifySessionError(error);

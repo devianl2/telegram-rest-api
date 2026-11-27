@@ -1,4 +1,4 @@
-import { Api, errors } from "teleproto";
+import { Api } from "teleproto";
 import { eq, and, inArray } from "drizzle-orm";
 import { TelegramClientService } from "./TelegramClientService";
 import { TelegramUtils, type SessionProblemKind } from "./TelegramUtils";
@@ -282,8 +282,9 @@ export class TelegramSessionWatchdog {
 			this.serverPositions.set(sessionId, state.pts);
 			return "authorized";
 		} catch (error) {
-			if (error instanceof errors.FloodWaitError) {
-				this.rateLimitedUntil.set(sessionId, Date.now() + error.seconds * 1000);
+			const floodSeconds = TelegramUtils.floodWaitSeconds(error);
+			if (floodSeconds !== null) {
+				this.rateLimitedUntil.set(sessionId, Date.now() + floodSeconds * 1000);
 				return "rate_limited";
 			}
 			this.probeErrors.set(sessionId, error);
