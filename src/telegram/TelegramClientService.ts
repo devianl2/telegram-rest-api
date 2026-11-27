@@ -41,6 +41,7 @@ export class TelegramClientService implements TelegramClientInterface {
 
 	private static readonly pool = new Map<string, TelegramClientService>();
 	private static readonly eventHandlers = new Map<string, EventHandler>();
+	private static readonly endedSessionIds = new Set<string>();
 
 	static sessionProblemListener:
 		| ((
@@ -136,6 +137,18 @@ export class TelegramClientService implements TelegramClientInterface {
 		}
 	}
 
+	static hasEnded(sessionId: string): boolean {
+		return TelegramClientService.endedSessionIds.has(sessionId);
+	}
+
+	static removeFromPool(sessionId: string, client: TelegramClientService): boolean {
+		if (TelegramClientService.pool.get(sessionId) !== client) return false;
+
+		TelegramClientService.stopEventHandler(sessionId);
+		TelegramClientService.pool.delete(sessionId);
+		return true;
+	}
+
 	/** Checks whether a session is currently held in the pool. */
 	static isPooled(sessionId: string): boolean {
 		return TelegramClientService.pool.has(sessionId);
@@ -214,13 +227,14 @@ export class TelegramClientService implements TelegramClientInterface {
 		if (!endedRow) {
 			return false;
 		}
+		TelegramClientService.endedSessionIds.add(sessionId);
 
 		console.log(
 			`[Session] Session id=${endedRow.id} user=${endedRow.telegram_user_id} disconnected reason=${reason} trigger=${endDetails.trigger} failingSince=${endDetails.failingSince ?? "none"} error=${endDetails.error === undefined ? "none" : TelegramUtils.loggableErrorMessage(endDetails.error)}`,
 		);
 
 		const pooledClient = TelegramClientService.pool.get(sessionId);
-		TelegramClientService.pool.delete(sessionId);
+		if (pooledClient) TelegramClientService.removeFromPool(sessionId, pooledClient);
 
 		try {
 			await TelegramClientService.notifySessionEnded(

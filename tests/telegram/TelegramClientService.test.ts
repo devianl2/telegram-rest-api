@@ -47,6 +47,7 @@ import type { SQL } from "drizzle-orm";
 import { DatabaseClient } from "../../src/database/DatabaseClient";
 import { SessionCallbackService } from "../../src/services/SessionCallbackService";
 import { TelegramClientService } from "../../src/telegram/TelegramClientService";
+import { TelegramSessionWatchdog } from "../../src/telegram/TelegramSessionWatchdog";
 import { messages, telegramSessions, tenantMessageState } from "../../src/database/schema";
 
 describe("TelegramClientService event handler", () => {
@@ -98,6 +99,297 @@ describe("TelegramClientService session problem reports", () => {
 		const report = reportOfStartedHandler();
 
 		expect(() => report("frozen", new Error("FROZEN_METHOD_INVALID"), "messages.SendMessage")).not.toThrow();
+	});
+});
+
+describe("TelegramClientService.removeFromPool", () => {
+	afterEach(() => {
+		startedHandlers.length = 0;
+		(TelegramClientService as any).pool.clear();
+		(TelegramClientService as any).eventHandlers.clear();
+	});
+
+	it("stops the event handler and removes the client when the pool holds that client", () => {
+		const client = { getClient: () => ({}) };
+		TelegramClientService.addToPool("session-1", client as never, "42");
+
+		expect(TelegramClientService.removeFromPool("session-1", client as never)).toBe(true);
+
+		expect(startedHandlers[0].stop).toHaveBeenCalledTimes(1);
+		expect(TelegramClientService.isPooled("session-1")).toBe(false);
+	});
+
+	it("leaves the pool and the handler alone when the pool holds another client for that session", () => {
+		const pooledClient = { getClient: () => ({}) };
+		TelegramClientService.addToPool("session-1", pooledClient as never, "42");
+
+		expect(TelegramClientService.removeFromPool("session-1", { getClient: () => ({}) } as never)).toBe(false);
+
+		expect(startedHandlers[0].stop).not.toHaveBeenCalled();
+		expect(TelegramClientService.getFromPool("session-1")).toBe(pooledClient);
+	});
+
+	it("answers false when the session is not pooled", () => {
+		expect(TelegramClientService.removeFromPool("session-1", { getClient: () => ({}) } as never)).toBe(false);
+	});
+});
+
+describe("a reconnect finishing next to an end of the same session", () => {
+	const originalServerName = process.env.SERVER_NAME;
+	let queryCount: number;
+	let steps: string[];
+	let updateAnswers: Promise<unknown[]>[];
+	let endNotice: Promise<boolean>;
+	let endingUpdate: Promise<unknown[]>;
+	let connectAnswer: Promise<unknown>;
+	let logoutInvoke: ReturnType<typeof vi.fn>;
+	let destroy: ReturnType<typeof vi.fn>;
+
+	function deferred<T>() {
+		let resolve!: (value: T) => void;
+		let reject!: (error: unknown) => void;
+		const promise = new Promise<T>((settle, fail) => {
+			resolve = settle;
+			reject = fail;
+		});
+		return { promise, resolve, reject };
+	}
+
+	async function flushEverything(): Promise<void> {
+		for (let turn = 0; turn < 50; turn++) await Promise.resolve();
+		await new Promise((resolve) => setImmediate(resolve));
+	}
+
+	function activeRow(): Record<string, unknown> {
+		return {
+			id: 1n,
+			session_id: "session-1",
+			telegram_user_id: "777",
+			callback_url: "https://example.com/callback",
+			status: "active",
+			disconnect_reason: null,
+		};
+	}
+
+	function reconnect(watchdog = new TelegramSessionWatchdog()): Promise<void> {
+		return (
+			watchdog as unknown as { reconnectSession: (session: Record<string, unknown>) => Promise<void> }
+		).reconnectSession(activeRow());
+	}
+
+	function end(): Promise<boolean> {
+		return TelegramClientService.invalidate("session-1", "logout", { trigger: "logout" });
+	}
+
+	function closedLines(): string[] {
+		return vi
+			.mocked(console.log)
+			.mock.calls.map(([line]) => String(line))
+			.filter((line) => line.includes("ended while reconnecting, client closed"));
+	}
+
+	beforeEach(() => {
+		process.env.SERVER_NAME = "server-a";
+		(TelegramClientService as any).endedSessionIds.clear();
+		queryCount = 0;
+		steps = [];
+		updateAnswers = [];
+		endNotice = Promise.resolve(true);
+		endingUpdate = Promise.resolve([
+			{ id: 1n, telegram_user_id: "777", callback_url: "https://example.com/callback" },
+		]);
+		const database = {
+			select: () => ({
+				from: () => ({
+					where: () => {
+						queryCount++;
+						return {};
+					},
+				}),
+			}),
+			update: () => ({
+				set: () => ({
+					where: () => {
+						queryCount++;
+						steps.push("update");
+						return Object.assign(Promise.resolve({ rowCount: 1 }), {
+							returning: () => updateAnswers.shift() ?? endingUpdate,
+						});
+					},
+				}),
+			}),
+			delete: () => ({
+				where: () => {
+					queryCount++;
+					return Promise.resolve({ rowCount: 1 });
+				},
+			}),
+		};
+		vi.spyOn(DatabaseClient, "getInstance").mockReturnValue({
+			execute: (operation: (database: unknown) => unknown) => operation(database),
+		} as unknown as DatabaseClient);
+		logoutInvoke = vi.fn(async () => true);
+		destroy = vi.fn().mockResolvedValue(undefined);
+		connectAnswer = Promise.resolve({
+			getClient: () => ({ invoke: logoutInvoke }),
+			destroy,
+		});
+		vi.spyOn(TelegramClientService, "initialize").mockImplementation(async () => (await connectAnswer) as never);
+		vi.mocked(SessionCallbackService.notify).mockReset();
+		vi.mocked(SessionCallbackService.notify).mockImplementation(async (_url, _event, _id, _user, status) => {
+			if (status === "reconnecting") return true;
+			steps.push("notice");
+			return endNotice;
+		});
+		vi.spyOn(console, "log").mockImplementation(() => {});
+		vi.spyOn(console, "warn").mockImplementation(() => {});
+		vi.spyOn(console, "error").mockImplementation(() => {});
+	});
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+		startedHandlers.length = 0;
+		(TelegramClientService as any).pool.clear();
+		(TelegramClientService as any).eventHandlers.clear();
+		(TelegramClientService as any).endedSessionIds.clear();
+		if (originalServerName === undefined) delete process.env.SERVER_NAME;
+		else process.env.SERVER_NAME = originalServerName;
+	});
+
+	it("pools a connected client without any database query after the connect", async () => {
+		await reconnect();
+
+		expect(TelegramClientService.isPooled("session-1")).toBe(true);
+		expect(queryCount).toBe(0);
+		expect(startedHandlers).toHaveLength(1);
+	});
+
+	it("logs a pooled client out once and leaves it unpooled when the session ends after the reconnect", async () => {
+		await reconnect();
+
+		await end();
+
+		expect(TelegramClientService.isPooled("session-1")).toBe(false);
+		expect(logoutInvoke).toHaveBeenCalledTimes(1);
+		expect(destroy).toHaveBeenCalledTimes(1);
+		expect(startedHandlers[0].stop).toHaveBeenCalled();
+	});
+
+	it("logs a pooled client out once when the end is slow to finish and the reconnect has returned", async () => {
+		const noticeAnswer = deferred<boolean>();
+		endNotice = noticeAnswer.promise;
+		await reconnect();
+
+		const ending = end();
+		await flushEverything();
+		noticeAnswer.resolve(true);
+		await ending;
+
+		expect(TelegramClientService.isPooled("session-1")).toBe(false);
+		expect(logoutInvoke).toHaveBeenCalledTimes(1);
+	});
+
+	it("pools a client that finishes connecting before the end returned and then logs it out once, closes it and stops its handler", async () => {
+		const updateResult = deferred<unknown[]>();
+		endingUpdate = updateResult.promise;
+
+		const ending = end();
+		await flushEverything();
+		await reconnect();
+		expect(TelegramClientService.isPooled("session-1")).toBe(true);
+		updateResult.resolve([{ id: 1n, telegram_user_id: "777", callback_url: "https://example.com/callback" }]);
+		await ending;
+
+		expect(TelegramClientService.isPooled("session-1")).toBe(false);
+		expect(logoutInvoke).toHaveBeenCalledTimes(1);
+		expect(destroy).toHaveBeenCalledTimes(1);
+		expect(startedHandlers[0].stop).toHaveBeenCalled();
+		expect(closedLines()).toHaveLength(0);
+	});
+
+	it("closes a client that finishes connecting after the end returned without a logout and without pooling it", async () => {
+		const connect = deferred<unknown>();
+		connectAnswer = connect.promise;
+
+		const reconnecting = reconnect();
+		await flushEverything();
+		await end();
+		connect.resolve({ getClient: () => ({ invoke: logoutInvoke }), destroy });
+		await reconnecting;
+
+		expect(TelegramClientService.isPooled("session-1")).toBe(false);
+		expect(destroy).toHaveBeenCalledTimes(1);
+		expect(startedHandlers).toHaveLength(0);
+		expect(logoutInvoke).not.toHaveBeenCalled();
+		expect(closedLines()).toEqual(["[Watchdog] Session id=1 ended while reconnecting, client closed"]);
+		expect(closedLines().join("")).not.toContain("session-1");
+	});
+
+	it("issues exactly one update before the notice on a normal end", async () => {
+		await end();
+
+		expect(steps.slice(0, steps.indexOf("notice") + 1)).toEqual(["update", "notice"]);
+	});
+
+	it("keeps the mark of a successful end when another end of the same session fails afterwards", async () => {
+		const connect = deferred<unknown>();
+		connectAnswer = connect.promise;
+
+		const reconnecting = reconnect();
+		await flushEverything();
+		await end();
+		updateAnswers.push(Promise.reject(new Error("database unavailable")));
+		updateAnswers[0].catch(() => {});
+		await expect(end()).rejects.toThrow("database unavailable");
+		connect.resolve({ getClient: () => ({ invoke: logoutInvoke }), destroy });
+		await reconnecting;
+
+		expect(TelegramClientService.isPooled("session-1")).toBe(false);
+		expect(destroy).toHaveBeenCalledTimes(1);
+	});
+
+	it("keeps the mark of a successful end when another end of the same session fails at the same time", async () => {
+		const connect = deferred<unknown>();
+		connectAnswer = connect.promise;
+		const failingUpdate = deferred<unknown[]>();
+		updateAnswers.push(failingUpdate.promise);
+		failingUpdate.promise.catch(() => {});
+
+		const reconnecting = reconnect();
+		await flushEverything();
+		const failingEnd = end();
+		failingEnd.catch(() => {});
+		await flushEverything();
+		await end();
+		failingUpdate.reject(new Error("database unavailable"));
+		await expect(failingEnd).rejects.toThrow("database unavailable");
+		connect.resolve({ getClient: () => ({ invoke: logoutInvoke }), destroy });
+		await reconnecting;
+
+		expect(TelegramClientService.isPooled("session-1")).toBe(false);
+		expect(destroy).toHaveBeenCalledTimes(1);
+	});
+
+	it("pools a later reconnect of a session whose end failed in the database", async () => {
+		endingUpdate = Promise.reject(new Error("database unavailable"));
+		endingUpdate.catch(() => {});
+
+		await expect(end()).rejects.toThrow("database unavailable");
+		await reconnect();
+
+		expect(TelegramClientService.isPooled("session-1")).toBe(true);
+		expect(destroy).not.toHaveBeenCalled();
+	});
+
+	it("pools a later reconnect of a string whose end found no active row, as a login retried with the same string needs", async () => {
+		endingUpdate = Promise.resolve([]);
+
+		await expect(end()).resolves.toBe(false);
+		await reconnect();
+
+		expect(TelegramClientService.isPooled("session-1")).toBe(true);
+		expect(destroy).not.toHaveBeenCalled();
+		expect(TelegramClientService.initialize).toHaveBeenCalledTimes(1);
 	});
 });
 
