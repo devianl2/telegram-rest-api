@@ -95,10 +95,17 @@ async function buildMentionEntity(
 	});
 }
 
+export type SessionProblemKind = "logged_out" | "frozen";
+
 export class TelegramUtils {
 	static loggableErrorMessage(error: unknown): string {
 		if (error instanceof Error && error.cause instanceof Error) return error.cause.message;
 		return error instanceof Error ? error.message : "unknown error";
+	}
+
+	static classifySessionError(error: unknown): SessionProblemKind | null {
+		if (TelegramUtils.isCredentialError(error)) return "logged_out";
+		return TelegramUtils.telegramErrorCode(error) === "FROZEN_METHOD_INVALID" ? "frozen" : null;
 	}
 
 	static telegramErrorCode(error: unknown): string | null {

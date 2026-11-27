@@ -217,3 +217,44 @@ describe("TelegramUtils.telegramErrorCode", () => {
 		},
 	);
 });
+
+describe("TelegramUtils.classifySessionError", () => {
+	function telegramError(errorMessage: string, code: number): Error {
+		return Object.assign(new Error(`RPCError ${code}: ${errorMessage}`), { errorMessage, code });
+	}
+
+	it.each([
+		["SESSION_REVOKED", 401],
+		["AUTH_KEY_UNREGISTERED", 401],
+		["USER_DEACTIVATED_BAN", 401],
+		["AUTH_KEY_DUPLICATED", 406],
+	])("classifies %s (status %i) as logged_out", (errorMessage, code) => {
+		expect(TelegramUtils.classifySessionError(telegramError(errorMessage, code))).toBe("logged_out");
+	});
+
+	it("classifies a 401 that carries no Telegram code as logged_out", () => {
+		expect(TelegramUtils.classifySessionError(Object.assign(new Error("Unauthorized"), { code: 401 }))).toBe(
+			"logged_out",
+		);
+	});
+
+	it("classifies FROZEN_METHOD_INVALID as frozen", () => {
+		expect(TelegramUtils.classifySessionError(telegramError("FROZEN_METHOD_INVALID", 420))).toBe("frozen");
+	});
+
+	it.each([
+		["PEER_ID_INVALID", 400],
+		["CHAT_WRITE_FORBIDDEN", 403],
+		["FLOOD_WAIT_200", 420],
+		["RPC_CALL_FAIL", 500],
+	])("classifies %s (status %i) as neither", (errorMessage, code) => {
+		expect(TelegramUtils.classifySessionError(telegramError(errorMessage, code))).toBeNull();
+	});
+
+	it.each([new Error("plain"), "SESSION_REVOKED", undefined, null, { code: 401 }])(
+		"returns null for %j that is not a Telegram error",
+		(input) => {
+			expect(TelegramUtils.classifySessionError(input)).toBeNull();
+		},
+	);
+});

@@ -9,7 +9,7 @@ import { eq, and } from "drizzle-orm";
 import { DatabaseClient } from "../database/DatabaseClient";
 import { DeliveryDispatcher } from "../services/DeliveryDispatcher";
 import { S3UploadService } from "../services/S3UploadService";
-import { TelegramUtils } from "./TelegramUtils";
+import { TelegramUtils, type SessionProblemKind } from "./TelegramUtils";
 import { telegramSessions, messages } from "../database/schema";
 
 const INIT_DELAY_MS = 5000;
@@ -126,6 +126,11 @@ export class EventHandler {
 		client: TelegramClient,
 		telegramUserId: string,
 		sessionId: string,
+		private readonly reportSessionProblem: (
+			kind: SessionProblemKind,
+			error: unknown,
+			requestName: string,
+		) => void,
 	) {
 		this.client = client;
 		this.telegramUserId = telegramUserId;
@@ -237,11 +242,29 @@ export class EventHandler {
 		}
 	}
 
+	private reportInvokeError(request: Api.AnyRequest, error: unknown): void {
+		if (request instanceof Api.updates.GetState) return;
+
+		const kind = TelegramUtils.classifySessionError(error);
+		if (!kind) return;
+
+		try {
+			this.reportSessionProblem(kind, error, request.className);
+		} catch (reportError) {
+			console.warn(
+				`[EventHandler] Reporting a session problem failed for user ${this.telegramUserId}: ${reportError instanceof Error ? reportError.message : reportError}`,
+			);
+		}
+	}
+
 	private limitCatchUpDuration(): void {
 		const originalInvoke = this.client.invoke;
 		this.originalInvoke = originalInvoke;
 		this.client.invoke = ((request: Api.AnyRequest, dcId?: number) => {
 			const reply = originalInvoke.call(this.client, request, dcId);
+			if (dcId === undefined) {
+				reply.catch((error: unknown) => this.reportInvokeError(request, error));
+			}
 			if (
 				!(
 					request instanceof Api.updates.GetDifference ||

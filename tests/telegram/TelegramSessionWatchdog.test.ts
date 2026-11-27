@@ -51,6 +51,7 @@ vi.mock("../../src/telegram/TelegramClientService", () => ({
 		isPooled: vi.fn(),
 		invalidate: vi.fn(),
 		notifySessionEnded: vi.fn(),
+		sessionProblemListener: undefined,
 		initialize: vi.fn(),
 		addToPool: vi.fn(),
 	},
@@ -59,6 +60,7 @@ vi.mock("../../src/telegram/TelegramClientService", () => ({
 import { SessionCallbackService } from "../../src/services/SessionCallbackService";
 import { TelegramClientService } from "../../src/telegram/TelegramClientService";
 import { TelegramSessionWatchdog } from "../../src/telegram/TelegramSessionWatchdog";
+import { EventHandler } from "../../src/telegram/EventHandler";
 
 interface FakeSession {
 	serverPosition: number;
@@ -1187,5 +1189,286 @@ describe("TelegramSessionWatchdog revoke log", () => {
 
 		expect(invalidate).toHaveBeenCalled();
 		expect(logLinesContaining(logSpy, "revoked")).toHaveLength(0);
+	});
+});
+
+describe("TelegramSessionWatchdog reported session problems", () => {
+	let watchdog: TelegramSessionWatchdog;
+
+	type ProblemListener = (
+		sessionId: string,
+		kind: "logged_out" | "frozen",
+		error: unknown,
+		requestName: string,
+	) => unknown;
+
+	function reportProblem(sessionId: string, kind: "logged_out" | "frozen", error: unknown): void {
+		const listener = (TelegramClientService as unknown as { sessionProblemListener?: ProblemListener })
+			.sessionProblemListener;
+		void listener!(sessionId, kind, error, "messages.SendMessage");
+	}
+
+	function telegramError(errorMessage: string, code: number): Error {
+		return Object.assign(new Error(`RPCError ${code}: ${errorMessage}`), { errorMessage, code });
+	}
+
+	function spyOnProbes() {
+		return vi.spyOn(
+			watchdog as unknown as { probeSession: () => Promise<unknown> },
+			"probeSession",
+		);
+	}
+
+	beforeEach(() => {
+		prepareWatchdogEnvironment();
+		watchdog = new TelegramSessionWatchdog();
+		vi.spyOn(console, "warn").mockImplementation(() => {});
+		watchdog.start();
+	});
+
+	afterEach(() => {
+		watchdog.stop();
+		(TelegramClientService as unknown as { sessionProblemListener?: unknown }).sessionProblemListener = undefined;
+		vi.useRealTimers();
+		vi.restoreAllMocks();
+	});
+
+	it("registers itself as the listener of session problems when it starts", () => {
+		expect(
+			(TelegramClientService as unknown as { sessionProblemListener?: unknown }).sessionProblemListener,
+		).toEqual(expect.any(Function));
+	});
+
+	it("ends a logged out session as soon as the reprobe confirms it, without waiting for a tick", async () => {
+		const reportedError = telegramError("SESSION_REVOKED", 401);
+		addSession("reported", 100, 100).probeError = reportedError;
+		const probeSession = spyOnProbes();
+
+		reportProblem("reported", "logged_out", reportedError);
+		await vi.advanceTimersByTimeAsync(20_000);
+
+		expect(probeSession).toHaveBeenCalledTimes(2);
+		expect(invalidate).toHaveBeenCalledTimes(1);
+		expect(invalidate).toHaveBeenCalledWith("reported", "SESSION_REVOKED", {
+			trigger: "invoke:messages.SendMessage",
+			error: reportedError,
+		});
+		expect(notify).not.toHaveBeenCalled();
+	});
+
+	it("keeps the session and tells nobody when the reprobe finds it authorized", async () => {
+		const reportedError = telegramError("SESSION_REVOKED", 401);
+		const session = addSession("reported", 100, 100);
+		session.probeError = reportedError;
+
+		reportProblem("reported", "logged_out", reportedError);
+		await vi.advanceTimersByTimeAsync(4_000);
+		session.probeError = undefined;
+		await vi.advanceTimersByTimeAsync(20_000);
+
+		expect(invalidate).not.toHaveBeenCalled();
+		expect(notify).not.toHaveBeenCalled();
+	});
+
+	it("ends a frozen account directly with its Telegram code and does not reprobe", async () => {
+		const reportedError = telegramError("FROZEN_METHOD_INVALID", 420);
+		addSession("reported", 100, 100);
+		const probeSession = spyOnProbes();
+
+		reportProblem("reported", "frozen", reportedError);
+		await vi.advanceTimersByTimeAsync(0);
+
+		expect(probeSession).not.toHaveBeenCalled();
+		expect(invalidate).toHaveBeenCalledTimes(1);
+		expect(invalidate).toHaveBeenCalledWith("reported", "FROZEN_METHOD_INVALID", {
+			trigger: "invoke:messages.SendMessage",
+			error: reportedError,
+		});
+	});
+
+	it("confirms and ends a session once when a tick and a report find it logged out together", async () => {
+		const reportedError = telegramError("SESSION_REVOKED", 401);
+		addSession("reported", 100, 100).probeError = reportedError;
+		const probeSession = spyOnProbes();
+
+		const tick = runTick(watchdog);
+		await vi.advanceTimersByTimeAsync(1_000);
+		reportProblem("reported", "logged_out", reportedError);
+		await vi.advanceTimersByTimeAsync(20_000);
+		await tick;
+
+		expect(probeSession).toHaveBeenCalledTimes(3);
+		expect(invalidate).toHaveBeenCalledTimes(1);
+	});
+
+	it("confirms and ends a session once when two reports arrive together", async () => {
+		const reportedError = telegramError("SESSION_REVOKED", 401);
+		addSession("reported", 100, 100).probeError = reportedError;
+		const probeSession = spyOnProbes();
+
+		reportProblem("reported", "logged_out", reportedError);
+		reportProblem("reported", "logged_out", reportedError);
+		await vi.advanceTimersByTimeAsync(20_000);
+
+		expect(probeSession).toHaveBeenCalledTimes(2);
+		expect(invalidate).toHaveBeenCalledTimes(1);
+	});
+
+	it("ends a frozen account once when two reports arrive together", async () => {
+		addSession("reported", 100, 100);
+
+		reportProblem("reported", "frozen", telegramError("FROZEN_METHOD_INVALID", 420));
+		reportProblem("reported", "frozen", telegramError("FROZEN_METHOD_INVALID", 420));
+		await vi.advanceTimersByTimeAsync(0);
+
+		expect(invalidate).toHaveBeenCalledTimes(1);
+	});
+
+	it("confirms a session again on a later report after the first confirmation found it authorized", async () => {
+		const reportedError = telegramError("SESSION_REVOKED", 401);
+		const session = addSession("reported", 100, 100);
+		session.probeError = reportedError;
+
+		reportProblem("reported", "logged_out", reportedError);
+		await vi.advanceTimersByTimeAsync(4_000);
+		session.probeError = undefined;
+		await vi.advanceTimersByTimeAsync(20_000);
+		session.probeError = reportedError;
+		reportProblem("reported", "logged_out", reportedError);
+		await vi.advanceTimersByTimeAsync(20_000);
+
+		expect(invalidate).toHaveBeenCalledTimes(1);
+	});
+
+	it("ignores a report for a session that is no longer in the pool", async () => {
+		vi.mocked(TelegramClientService.getFromPool).mockReturnValue(undefined);
+		const probeSession = spyOnProbes();
+
+		reportProblem("gone", "logged_out", telegramError("SESSION_REVOKED", 401));
+		reportProblem("gone", "frozen", telegramError("FROZEN_METHOD_INVALID", 420));
+		await vi.advanceTimersByTimeAsync(20_000);
+
+		expect(probeSession).not.toHaveBeenCalled();
+		expect(invalidate).not.toHaveBeenCalled();
+	});
+
+	it("does not throw when ending the session fails", async () => {
+		addSession("reported", 100, 100);
+		invalidate.mockRejectedValue(new Error("database unavailable"));
+
+		reportProblem("reported", "frozen", telegramError("FROZEN_METHOD_INVALID", 420));
+
+		await expect(vi.advanceTimersByTimeAsync(0)).resolves.not.toThrow();
+	});
+});
+
+describe("TelegramSessionWatchdog reported problem errors", () => {
+	let watchdog: TelegramSessionWatchdog;
+	const sessionString = "secret-session-string-4c8e";
+
+	beforeEach(() => {
+		prepareWatchdogEnvironment();
+		watchdog = new TelegramSessionWatchdog();
+		vi.spyOn(console, "warn").mockImplementation(() => {});
+		watchdog.start();
+	});
+
+	afterEach(() => {
+		watchdog.stop();
+		(TelegramClientService as unknown as { sessionProblemListener?: unknown }).sessionProblemListener = undefined;
+		vi.useRealTimers();
+		vi.restoreAllMocks();
+	});
+
+	it("never carries the session string when ending a reported session fails in the database", async () => {
+		addSession(sessionString, 100, 100);
+		invalidate.mockRejectedValue(databaseFailure(sessionString));
+		const listener = (TelegramClientService as unknown as {
+			sessionProblemListener: (sessionId: string, kind: string, error: unknown, requestName: string) => void;
+		}).sessionProblemListener;
+
+		listener(sessionString, "frozen", new Error("FROZEN_METHOD_INVALID"), "messages.SendMessage");
+		await vi.advanceTimersByTimeAsync(0);
+
+		expect(everythingLogged()).not.toContain(sessionString);
+		expect(everythingLogged()).toContain("connect ECONNREFUSED");
+	});
+});
+
+describe("TelegramSessionWatchdog with the real event handler wrapper", () => {
+	let watchdog: TelegramSessionWatchdog;
+	let handler: EventHandler;
+
+	function revoked(): Error {
+		return Object.assign(new Error("RPCError 401: SESSION_REVOKED"), {
+			errorMessage: "SESSION_REVOKED",
+			code: 401,
+		});
+	}
+
+	function wireSession(): { invoke: ReturnType<typeof vi.fn> } {
+		const telegramClient = {
+			connected: true,
+			invoke: vi.fn(() => Promise.reject(revoked())),
+			updateManager: { state: { pts: 100 } },
+			catchUp: vi.fn(),
+		};
+		addSession("wired", 100, 100);
+		vi.mocked(TelegramClientService.getPooledSessionIds).mockReturnValue(["wired"]);
+		vi.mocked(TelegramClientService.getFromPool).mockReturnValue({
+			getClient: () => telegramClient,
+		} as never);
+		handler = new EventHandler(telegramClient as never, "42", "wired", (kind, error, requestName) =>
+			(TelegramClientService as unknown as {
+				sessionProblemListener?: (sessionId: string, kind: string, error: unknown, requestName: string) => void;
+			}).sessionProblemListener?.("wired", kind, error, requestName),
+		);
+		(handler as unknown as { limitCatchUpDuration: () => void }).limitCatchUpDuration();
+		return telegramClient;
+	}
+
+	beforeEach(() => {
+		prepareWatchdogEnvironment();
+		watchdog = new TelegramSessionWatchdog();
+		vi.spyOn(console, "warn").mockImplementation(() => {});
+		watchdog.start();
+	});
+
+	afterEach(() => {
+		handler?.stop();
+		watchdog.stop();
+		vi.useRealTimers();
+		vi.restoreAllMocks();
+	});
+
+	it("ends a logout found by the probe with the probe trigger, not the trigger of the probe's own call", async () => {
+		wireSession();
+
+		const tick = runTick(watchdog);
+		await vi.advanceTimersByTimeAsync(20_000);
+		await tick;
+
+		expect(invalidate).toHaveBeenCalledTimes(1);
+		expect(invalidate).toHaveBeenCalledWith(
+			"wired",
+			"SESSION_REVOKED",
+			expect.objectContaining({ trigger: "probe" }),
+		);
+	});
+
+	it("still ends a logout found by a send with the trigger of that request", async () => {
+		const telegramClient = wireSession();
+
+		void telegramClient
+			.invoke(new Api.messages.SendMessage({ peer: new Api.InputPeerSelf(), message: "hello" }))
+			.catch(() => {});
+		await vi.advanceTimersByTimeAsync(20_000);
+
+		expect(invalidate).toHaveBeenCalledTimes(1);
+		expect(invalidate).toHaveBeenCalledWith(
+			"wired",
+			"SESSION_REVOKED",
+			expect.objectContaining({ trigger: "invoke:messages.SendMessage" }),
+		);
 	});
 });

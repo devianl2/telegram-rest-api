@@ -9,7 +9,7 @@ import { TelegramClientInterface } from "./interface/Telegram";
 import { SessionCallbackService } from "../services/SessionCallbackService";
 import { SessionDisconnectReason } from "./SessionDisconnectReason";
 import { messages, telegramSessions, tenantMessageState } from "../database/schema";
-import { TelegramUtils } from "./TelegramUtils";
+import { TelegramUtils, type SessionProblemKind } from "./TelegramUtils";
 
 const LOGOUT_DEADLINE_MS = 10_000;
 
@@ -41,6 +41,15 @@ export class TelegramClientService implements TelegramClientInterface {
 
 	private static readonly pool = new Map<string, TelegramClientService>();
 	private static readonly eventHandlers = new Map<string, EventHandler>();
+
+	static sessionProblemListener:
+		| ((
+				sessionId: string,
+				kind: SessionProblemKind,
+				error: unknown,
+				requestName: string,
+		  ) => void)
+		| undefined;
 
 	// ── Instance State ─────────────────────────────────────────────────
 
@@ -353,6 +362,8 @@ export class TelegramClientService implements TelegramClientInterface {
 			client.getClient(),
 			telegramUserId,
 			sessionId,
+			(kind, error, requestName) =>
+				TelegramClientService.sessionProblemListener?.(sessionId, kind, error, requestName),
 		);
 		TelegramClientService.eventHandlers.set(sessionId, handler);
 

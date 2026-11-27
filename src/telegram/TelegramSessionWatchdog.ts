@@ -1,7 +1,7 @@
 import { Api } from "teleproto";
 import { eq, and, inArray } from "drizzle-orm";
 import { TelegramClientService } from "./TelegramClientService";
-import { TelegramUtils } from "./TelegramUtils";
+import { TelegramUtils, type SessionProblemKind } from "./TelegramUtils";
 import { DatabaseClient } from "../database/DatabaseClient";
 import { SessionStatus } from "../database/constants/SessionStatus";
 import { SessionCallbackService } from "../services/SessionCallbackService";
@@ -89,6 +89,8 @@ export class TelegramSessionWatchdog {
 
 	private readonly probeErrors = new Map<string, unknown>();
 
+	private readonly sessionsUnderConfirmation = new Set<string>();
+
 	private readonly stallTrackers = new Map<
 		string,
 		{ localPosition: number; stalledSince: number }
@@ -127,6 +129,10 @@ export class TelegramSessionWatchdog {
 			parseInt(process.env.WATCHDOG_INTERVAL_SECONDS ?? "60", 10),
 		);
 
+		TelegramClientService.sessionProblemListener = (sessionId, kind, error, requestName) => {
+			void this.handleReportedProblem(sessionId, kind, error, requestName);
+		};
+
 		this.timer = setInterval(() => {
 			this.tick().catch((error) => {
 				console.error(
@@ -143,11 +149,72 @@ export class TelegramSessionWatchdog {
 		if (this.timer) {
 			clearInterval(this.timer);
 			this.timer = null;
+			TelegramClientService.sessionProblemListener = undefined;
 			console.log("[Watchdog] Stopped");
 		}
 	}
 
 	// ── Private ──────────────────────────────────────────────────────────
+
+	private async runOncePerSession(
+		sessionId: string,
+		work: () => Promise<void>,
+	): Promise<void> {
+		if (this.sessionsUnderConfirmation.has(sessionId)) return;
+
+		this.sessionsUnderConfirmation.add(sessionId);
+		try {
+			await work();
+		} finally {
+			this.sessionsUnderConfirmation.delete(sessionId);
+		}
+	}
+
+	private async confirmThenEnd(
+		sessionId: string,
+		client: TelegramClientService,
+		trigger: string,
+	): Promise<void> {
+		const confirmed = await this.reprobeWithRetries(sessionId, client);
+		if (confirmed === "credential_error") {
+			await this.revokeUnauthorizedSession(sessionId, trigger);
+			this.failureRuns.delete(sessionId);
+			this.lastEmittedReason.delete(sessionId);
+		} else if (confirmed === "authorized") {
+			this.failureRuns.delete(sessionId);
+			this.lastEmittedReason.delete(sessionId);
+		}
+		// transient_error → inconclusive; leave state for the next tick
+	}
+
+	private async handleReportedProblem(
+		sessionId: string,
+		kind: SessionProblemKind,
+		error: unknown,
+		requestName: string,
+	): Promise<void> {
+		const client = TelegramClientService.getFromPool(sessionId);
+		if (!client) return;
+
+		const trigger = SessionEndTrigger.invoke(requestName);
+		try {
+			await this.runOncePerSession(sessionId, async () => {
+				if (kind === "frozen") {
+					await TelegramClientService.invalidate(
+						sessionId,
+						SessionDisconnectReason.fromError(error, client.getClient().connected ?? false),
+						{ trigger, error },
+					);
+					return;
+				}
+				await this.confirmThenEnd(sessionId, client, trigger);
+			});
+		} catch (handlingError) {
+			console.error(
+				`[Watchdog] Ending a reported ${kind} session failed session=${TelegramUtils.hashSession(sessionId).slice(0, 12)}: ${TelegramUtils.loggableErrorMessage(handlingError)}`,
+			);
+		}
+	}
 
 	/**
 	 * Single watchdog tick.
@@ -287,16 +354,9 @@ export class TelegramSessionWatchdog {
 			const client = TelegramClientService.getFromPool(sessionId);
 			if (!client) continue;
 
-			const confirmed = await this.reprobeWithRetries(sessionId, client);
-			if (confirmed === "credential_error") {
-				await this.revokeUnauthorizedSession(sessionId);
-				this.failureRuns.delete(sessionId);
-				this.lastEmittedReason.delete(sessionId);
-			} else if (confirmed === "authorized") {
-				this.failureRuns.delete(sessionId);
-				this.lastEmittedReason.delete(sessionId);
-			}
-			// transient_error → inconclusive; leave state for the next tick
+			await this.runOncePerSession(sessionId, () =>
+				this.confirmThenEnd(sessionId, client, SessionEndTrigger.PROBE),
+			);
 		}
 
 		const total = results.size;
@@ -353,6 +413,7 @@ export class TelegramSessionWatchdog {
 			) {
 				await this.revokeUnauthorizedSession(
 					sessionId,
+					SessionEndTrigger.PROBE,
 					new Date(failureRun.firstFailedAt).toISOString(),
 				);
 				this.failureRuns.delete(sessionId);
@@ -499,6 +560,7 @@ export class TelegramSessionWatchdog {
 
 	private async revokeUnauthorizedSession(
 		sessionId: string,
+		trigger: string,
 		failingSince?: string,
 	): Promise<void> {
 		const probeError = this.probeErrors.get(sessionId);
@@ -506,7 +568,7 @@ export class TelegramSessionWatchdog {
 		await TelegramClientService.invalidate(
 			sessionId,
 			SessionDisconnectReason.fromError(probeError, connected),
-			{ trigger: SessionEndTrigger.PROBE, failingSince, error: probeError },
+			{ trigger, failingSince, error: probeError },
 		);
 	}
 

@@ -2,13 +2,19 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createHash } from "node:crypto";
 import { DrizzleQueryError } from "drizzle-orm";
 
-const startedHandlers: { start: ReturnType<typeof vi.fn>; stop: ReturnType<typeof vi.fn> }[] = [];
+const startedHandlers: {
+	start: ReturnType<typeof vi.fn>;
+	stop: ReturnType<typeof vi.fn>;
+	constructorArguments: unknown[];
+}[] = [];
 
 vi.mock("../../src/telegram/EventHandler", () => ({
 	EventHandler: class {
 		start = vi.fn().mockResolvedValue(undefined);
 		stop = vi.fn();
-		constructor() {
+		constructorArguments: unknown[];
+		constructor(...constructorArguments: unknown[]) {
+			this.constructorArguments = constructorArguments;
 			startedHandlers.push(this);
 		}
 	},
@@ -64,7 +70,64 @@ describe("TelegramClientService event handler", () => {
 	});
 });
 
+describe("TelegramClientService session problem reports", () => {
+	afterEach(() => {
+		startedHandlers.length = 0;
+		(TelegramClientService as any).eventHandlers.clear();
+		(TelegramClientService as any).sessionProblemListener = undefined;
+	});
+
+	function reportOfStartedHandler(): (kind: string, error: unknown, requestName: string) => void {
+		(TelegramClientService as any).startEventHandler("session-1", { getClient: () => ({}) }, "42");
+		return startedHandlers[0].constructorArguments[3] as never;
+	}
+
+	it("gives the event handler a reporter that forwards to the registered listener with the session id", () => {
+		const listener = vi.fn();
+		(TelegramClientService as any).sessionProblemListener = listener;
+		const error = new Error("SESSION_REVOKED");
+
+		reportOfStartedHandler()("logged_out", error, "messages.SendMessage");
+
+		expect(listener).toHaveBeenCalledTimes(1);
+		expect(listener).toHaveBeenCalledWith("session-1", "logged_out", error, "messages.SendMessage");
+	});
+
+	it("drops the report silently when no listener is registered", () => {
+		(TelegramClientService as any).sessionProblemListener = undefined;
+		const report = reportOfStartedHandler();
+
+		expect(() => report("frozen", new Error("FROZEN_METHOD_INVALID"), "messages.SendMessage")).not.toThrow();
+	});
+});
+
 describe("TelegramClientService.invalidate", () => {
+	it("stops the event handler before it logs out, so a logout rejected as unauthorized is not reported again", async () => {
+		const handlerStopsWhenLogoutIsSent: number[] = [];
+		(TelegramClientService as any).startEventHandler("session-1", { getClient: () => ({}) }, "42");
+		const handler = startedHandlers[0];
+		(TelegramClientService as any).pool.set("session-1", {
+			getClient: () => ({
+				invoke: vi.fn(async () => {
+					handlerStopsWhenLogoutIsSent.push(handler.stop.mock.calls.length);
+					throw Object.assign(new Error("RPCError 401: AUTH_KEY_UNREGISTERED"), {
+						errorMessage: "AUTH_KEY_UNREGISTERED",
+						code: 401,
+					});
+				}),
+			}),
+			destroy: vi.fn().mockResolvedValue(undefined),
+		});
+		const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+		await TelegramClientService.invalidate("session-1", "SESSION_REVOKED", probeEnd);
+		warnSpy.mockRestore();
+
+		expect(handlerStopsWhenLogoutIsSent).toEqual([1]);
+		startedHandlers.length = 0;
+		(TelegramClientService as any).eventHandlers.clear();
+	});
+
 	afterEach(() => {
 		vi.useRealTimers();
 		databaseCalls = 0;

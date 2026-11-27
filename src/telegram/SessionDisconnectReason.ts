@@ -53,4 +53,8 @@ export class SessionEndTrigger {
 	static readonly STALLED = "stalled";
 	static readonly RECONNECT = "reconnect";
 	static readonly LOGOUT = "logout";
+
+	static invoke(requestName: string): string {
+		return `invoke:${requestName}`;
+	}
 }
