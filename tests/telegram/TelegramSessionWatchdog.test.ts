@@ -1952,3 +1952,270 @@ describe("TelegramSessionWatchdog reconnects of sessions missing from the pool",
 		});
 	});
 });
+
+describe("TelegramSessionWatchdog sessions that cannot reconnect", () => {
+	let watchdog: TelegramSessionWatchdog;
+	let warnSpy: ReturnType<typeof vi.spyOn>;
+	const pooledSessionIds = new Set<string>();
+	const connectBehaviour = new Map<string, () => Promise<unknown>>();
+
+	function refusedConnection(): Error {
+		return Object.assign(new Error("connect ECONNREFUSED 149.154.167.91:443"), { code: "ECONNREFUSED" });
+	}
+
+	function addMissingSession(sessionId: string, error: Error = refusedConnection()): void {
+		addSession(sessionId, 100, 100);
+		connectBehaviour.set(sessionId, () => Promise.reject(error));
+	}
+
+	function addPooledSession(sessionId: string): void {
+		addSession(sessionId, 100, 100);
+		pooledSessionIds.add(sessionId);
+	}
+
+	async function tickNow(): Promise<void> {
+		void runTick(watchdog);
+		await vi.advanceTimersByTimeAsync(0);
+	}
+
+	async function tickEveryMinute(times: number): Promise<void> {
+		for (let minute = 0; minute < times; minute++) {
+			await vi.advanceTimersByTimeAsync(60_000);
+			await tickNow();
+		}
+	}
+
+	beforeEach(() => {
+		prepareWatchdogEnvironment();
+		watchdog = new TelegramSessionWatchdog();
+		warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		pooledSessionIds.clear();
+		connectBehaviour.clear();
+		vi.mocked(TelegramClientService.getPooledSessionIds).mockImplementation(() => [...pooledSessionIds]);
+		vi.mocked(TelegramClientService.isPooled).mockImplementation((sessionId) => pooledSessionIds.has(sessionId));
+		vi.mocked(TelegramClientService.addToPool).mockImplementation((sessionId) => {
+			pooledSessionIds.add(sessionId);
+		});
+		vi.mocked(TelegramClientService.initialize).mockImplementation(
+			(sessionId: string) => connectBehaviour.get(sessionId)!() as never,
+		);
+	});
+
+	afterEach(() => {
+		watchdog.stop();
+		vi.useRealTimers();
+		vi.restoreAllMocks();
+	});
+
+	it("ends the one session that keeps failing after three minutes and at least two attempts, with the system code of the last error", async () => {
+		for (const sessionId of ["healthy-1", "healthy-2", "healthy-3", "healthy-4"]) addPooledSession(sessionId);
+		const lastError = refusedConnection();
+		addMissingSession("missing", lastError);
+		const clockStart = Date.now();
+
+		await tickNow();
+		await tickEveryMinute(2);
+
+		expect(invalidate).not.toHaveBeenCalled();
+
+		await tickEveryMinute(1);
+
+		expect(invalidate).toHaveBeenCalledTimes(1);
+		expect(invalidate).toHaveBeenCalledWith("missing", "ECONNREFUSED", {
+			trigger: "reconnect",
+			failingSince: new Date(clockStart).toISOString(),
+			error: lastError,
+		});
+	});
+
+	it("keeps a session that failed twice in under three minutes", async () => {
+		addPooledSession("healthy");
+		addMissingSession("missing");
+
+		await tickNow();
+		await tickEveryMinute(1);
+		await vi.advanceTimersByTimeAsync(100_000);
+		await tickNow();
+
+		expect(invalidate).not.toHaveBeenCalled();
+	});
+
+	it("keeps a session whose one attempt hung for more than three minutes before it failed", async () => {
+		addPooledSession("healthy");
+		addSession("missing", 100, 100);
+		let failAttempt: (error: Error) => void = () => {};
+		connectBehaviour.set(
+			"missing",
+			() => new Promise((_resolve, reject) => {
+				failAttempt = reject;
+			}),
+		);
+
+		await tickNow();
+		await vi.advanceTimersByTimeAsync(4 * 60_000);
+		failAttempt(refusedConnection());
+		await vi.advanceTimersByTimeAsync(0);
+
+		expect(invalidate).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		["Connection to 149.154.167.91:443/TCPFull timed out after 10s", undefined, "connect_timeout"],
+		["boom", undefined, "unreachable"],
+		["Connection to dc 2 was lost", undefined, "connection_lost"],
+	])("gives the reason of the last error when %j ended the session", async (message, code, expectedReason) => {
+		addPooledSession("healthy");
+		addMissingSession("missing", Object.assign(new Error(message), code ? { code } : {}));
+
+		await tickNow();
+		await tickEveryMinute(3);
+
+		expect(invalidate).toHaveBeenCalledTimes(1);
+		expect(invalidate).toHaveBeenCalledWith("missing", expectedReason, expect.objectContaining({ trigger: "reconnect" }));
+	});
+
+	it("ends nobody when every active session fails to reconnect, however long it lasts", async () => {
+		for (const sessionId of ["one", "two", "three"]) addMissingSession(sessionId);
+
+		await tickNow();
+		await tickEveryMinute(10);
+
+		expect(invalidate).not.toHaveBeenCalled();
+	});
+
+	it("starts the clock of the one session still failing when the others recover, without counting the time before", async () => {
+		for (const sessionId of ["one", "two", "three"]) addMissingSession(sessionId);
+
+		await tickNow();
+		await tickEveryMinute(10);
+		connectBehaviour.set("one", () => Promise.resolve({}));
+		connectBehaviour.set("two", () => Promise.resolve({}));
+		let failAttempt: (error: Error) => void = () => {};
+		connectBehaviour.set(
+			"three",
+			() => new Promise((_resolve, reject) => {
+				failAttempt = reject;
+			}),
+		);
+		await vi.advanceTimersByTimeAsync(60_000);
+		await tickNow();
+		failAttempt(refusedConnection());
+		connectBehaviour.set("three", () => Promise.reject(refusedConnection()));
+		await vi.advanceTimersByTimeAsync(0);
+
+		expect(invalidate).not.toHaveBeenCalled();
+
+		await tickEveryMinute(2);
+
+		expect(invalidate).not.toHaveBeenCalled();
+
+		await tickEveryMinute(2);
+
+		expect(invalidate).toHaveBeenCalledTimes(1);
+		expect(invalidate).toHaveBeenCalledWith("three", "ECONNREFUSED", expect.objectContaining({ trigger: "reconnect" }));
+	});
+
+	it("ends nobody when more than half of the active sessions fail to reconnect and says so in one log line", async () => {
+		addPooledSession("healthy-1");
+		addPooledSession("healthy-2");
+		for (const sessionId of ["one", "two", "three"]) addMissingSession(sessionId);
+
+		await tickNow();
+		await tickEveryMinute(9);
+
+		expect(invalidate).not.toHaveBeenCalled();
+		expect(
+			warnSpy.mock.calls.filter(([line]) => String(line).includes("failed to reconnect")),
+		).toHaveLength(1);
+	});
+
+	it("starts a new three minute clock after a reconnect succeeded", async () => {
+		addPooledSession("healthy");
+		addMissingSession("missing");
+
+		await tickNow();
+		await tickEveryMinute(2);
+		connectBehaviour.set("missing", () => Promise.resolve({}));
+		await tickEveryMinute(1);
+		expect(pooledSessionIds.has("missing")).toBe(true);
+
+		pooledSessionIds.delete("missing");
+		connectBehaviour.set("missing", () => Promise.reject(refusedConnection()));
+		await tickEveryMinute(3);
+		expect(invalidate).not.toHaveBeenCalled();
+
+		await tickEveryMinute(1);
+
+		expect(invalidate).toHaveBeenCalledTimes(1);
+	});
+
+	it("forgets a session whose row left the query, so a later failure starts a new clock", async () => {
+		addPooledSession("healthy");
+		addMissingSession("missing");
+
+		await tickNow();
+		await tickEveryMinute(2);
+		const rowIndex = sessionRows.findIndex((row) => row.session_id === "missing");
+		const [removedRow] = sessionRows.splice(rowIndex, 1);
+		await tickEveryMinute(5);
+		sessionRows.push(removedRow);
+		await tickEveryMinute(2);
+
+		expect(invalidate).not.toHaveBeenCalled();
+	});
+
+	it("never ends a session whose reconnect keeps answering with a rate limit and does not try again before the time is over", async () => {
+		addPooledSession("healthy");
+		addSession("limited", 100, 100);
+		connectBehaviour.set("limited", () =>
+			Promise.reject(new errors.FloodWaitError({ request: new Api.updates.GetState(), capture: 300 })),
+		);
+		const initialize = vi.mocked(TelegramClientService.initialize);
+
+		await tickNow();
+
+		expect(initialize).toHaveBeenCalledTimes(1);
+		expect(notify.mock.calls.map(([, , , , , reason]) => String(reason))).toEqual([
+			"reconnecting",
+			"reconnect_failed",
+		]);
+
+		await tickEveryMinute(4);
+
+		expect(initialize).toHaveBeenCalledTimes(1);
+
+		await tickEveryMinute(2);
+
+		expect(initialize).toHaveBeenCalledTimes(2);
+
+		await tickEveryMinute(4);
+
+		expect(invalidate).not.toHaveBeenCalled();
+	});
+
+	it("sends the reconnect failed callback for every failure except the one that ends the session", async () => {
+		addPooledSession("healthy");
+		addMissingSession("missing");
+
+		await tickNow();
+		await tickEveryMinute(3);
+
+		const reasons = notify.mock.calls.map(([, , , , , reason]) => String(reason));
+		expect(invalidate).toHaveBeenCalledTimes(1);
+		expect(reasons.filter((reason) => reason === "reconnect_failed")).toHaveLength(3);
+		expect(reasons[reasons.length - 1]).toBe("reconnecting");
+	});
+
+	it("sends no callback of its own when it ends a session, only the end flow of invalidate", async () => {
+		addPooledSession("healthy");
+		addMissingSession("missing");
+
+		await tickNow();
+		await tickEveryMinute(3);
+
+		expect(invalidate).toHaveBeenCalledTimes(1);
+		const reasons = new Set(notify.mock.calls.map(([, , , , , reason]) => String(reason)));
+		expect([...reasons].every((reason) => reason === "reconnecting" || reason === "reconnect_failed")).toBe(true);
+	});
+});

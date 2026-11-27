@@ -47,6 +47,7 @@ const REVOKE_AFTER_FAILED_CHECKS = 3;
 
 const MAX_CONCURRENT_RECONNECTS = 10;
 const SLOW_RECONNECT_MS = 3 * 60_000;
+const REVOKE_AFTER_FAILED_RECONNECTS = 2;
 
 const STALL_CONFIRM_MS = 5 * 60_000;
 const TICK_OVERRUN_LOG_INTERVAL_MS = 5 * 60_000;
@@ -101,6 +102,10 @@ export class TelegramSessionWatchdog {
 	private readonly sessionsUnderConfirmation = new Set<string>();
 
 	private readonly reconnectingSessions = new Map<string, { rowId: bigint; startedAt: number }>();
+
+	private readonly failingToReconnectSessionIds = new Set<string>();
+
+	private activeSessionCount = 0;
 
 	private waitingReconnects: TelegramSessionRecord[] = [];
 
@@ -347,8 +352,8 @@ export class TelegramSessionWatchdog {
 		const pooledIds = TelegramClientService.getPooledSessionIds();
 		if (pooledIds.length === 0) return;
 
-		for (const sessionId of this.rateLimitedUntil.keys()) {
-			if (!pooledIds.includes(sessionId)) this.rateLimitedUntil.delete(sessionId);
+		for (const [sessionId, limitedUntil] of this.rateLimitedUntil) {
+			if (Date.now() >= limitedUntil) this.rateLimitedUntil.delete(sessionId);
 		}
 
 		const results = new Map<string, ProbeOutcome>();
@@ -398,23 +403,15 @@ export class TelegramSessionWatchdog {
 			(v) => v !== "authorized",
 		).length;
 
-		if (failedCount === total && total > 1) {
+		if (this.isMostlyFailing(failedCount, total)) {
+			const allFailed = failedCount === total;
 			this.logAtMostEvery(
-				"all-sessions-failed",
+				allFailed ? "all-sessions-failed" : "most-sessions-failed",
 				REPEATED_LOG_INTERVAL_MS,
 				"warn",
-				`[Watchdog] All ${total} sessions failed authorization — likely a network issue, skipping eviction`,
-			);
-			this.pauseFailureRuns(results);
-			return;
-		}
-
-		if (total > 2 && failedCount / total > 0.5) {
-			this.logAtMostEvery(
-				"most-sessions-failed",
-				REPEATED_LOG_INTERVAL_MS,
-				"warn",
-				`[Watchdog] ${failedCount}/${total} sessions failed — likely a network issue, skipping eviction`,
+				allFailed
+					? `[Watchdog] All ${total} sessions failed authorization — likely a network issue, skipping eviction`
+					: `[Watchdog] ${failedCount}/${total} sessions failed — likely a network issue, skipping eviction`,
 			);
 			this.pauseFailureRuns(results);
 			return;
@@ -427,19 +424,7 @@ export class TelegramSessionWatchdog {
 				continue;
 			}
 
-			const failureRun = this.failureRuns.get(sessionId) ?? {
-				failingMilliseconds: 0,
-				failedChecks: 0,
-				lastCountedAt: undefined,
-				firstFailedAt: this.tickStartedAt,
-			};
-			if (failureRun.lastCountedAt !== undefined) {
-				failureRun.failingMilliseconds +=
-					this.tickStartedAt - failureRun.lastCountedAt;
-			}
-			failureRun.lastCountedAt = this.tickStartedAt;
-			failureRun.failedChecks++;
-			this.failureRuns.set(sessionId, failureRun);
+			const failureRun = this.countFailedCheck(sessionId, this.tickStartedAt);
 
 			if (
 				failureRun.failingMilliseconds >= REVOKE_AFTER_FAILING_MS &&
@@ -687,6 +672,18 @@ export class TelegramSessionWatchdog {
 			return;
 		}
 
+		this.activeSessionCount = activeSessions.filter(
+			(session) => session.status === SessionStatus.ACTIVE,
+		).length;
+		const activeSessionIds = new Set(
+			activeSessions
+				.filter((session) => session.status === SessionStatus.ACTIVE)
+				.map((session) => session.session_id),
+		);
+		for (const sessionId of [...this.failingToReconnectSessionIds]) {
+			if (!activeSessionIds.has(sessionId)) this.forgetReconnectFailures(sessionId);
+		}
+
 		const missingFromPool: TelegramSessionRecord[] = [];
 		const disconnectingSessions: TelegramSessionRecord[] = [];
 		for (const session of activeSessions) {
@@ -697,7 +694,8 @@ export class TelegramSessionWatchdog {
 
 			if (
 				TelegramClientService.isPooled(session.session_id) ||
-				this.reconnectingSessions.has(session.session_id)
+				this.reconnectingSessions.has(session.session_id) ||
+				this.isRateLimited(session.session_id)
 			) {
 				continue;
 			}
@@ -786,6 +784,7 @@ export class TelegramSessionWatchdog {
 				session.telegram_user_id,
 			);
 			this.lastEmittedReason.delete(session.session_id);
+			this.forgetReconnectFailures(session.session_id);
 			console.log(
 				`[Watchdog] Session id=${session.id} reconnect successfully`,
 			);
@@ -804,6 +803,15 @@ export class TelegramSessionWatchdog {
 					{ trigger: SessionEndTrigger.RECONNECT, error },
 				);
 				this.lastEmittedReason.delete(session.session_id);
+				this.forgetReconnectFailures(session.session_id);
+				return;
+			}
+
+			const floodSeconds = TelegramUtils.floodWaitSeconds(error);
+			if (floodSeconds !== null) {
+				this.rateLimitedUntil.set(session.session_id, Date.now() + floodSeconds * 1000);
+				this.pauseFailureRun(session.session_id);
+			} else if (await this.endWhenReconnectKeepsFailing(session, error)) {
 				return;
 			}
 
@@ -826,6 +834,72 @@ export class TelegramSessionWatchdog {
 				);
 			}
 		}
+	}
+
+	private isMostlyFailing(failedCount: number, total: number): boolean {
+		return (failedCount === total && total > 1) || (total > 2 && failedCount / total > 0.5);
+	}
+
+	private countFailedCheck(sessionId: string, countedAt: number) {
+		const failureRun = this.failureRuns.get(sessionId) ?? {
+			failingMilliseconds: 0,
+			failedChecks: 0,
+			lastCountedAt: undefined,
+			firstFailedAt: countedAt,
+		};
+		if (failureRun.lastCountedAt !== undefined) {
+			failureRun.failingMilliseconds += countedAt - failureRun.lastCountedAt;
+		}
+		failureRun.lastCountedAt = countedAt;
+		failureRun.failedChecks++;
+		this.failureRuns.set(sessionId, failureRun);
+		return failureRun;
+	}
+
+	private forgetReconnectFailures(sessionId: string): void {
+		this.failingToReconnectSessionIds.delete(sessionId);
+		this.failureRuns.delete(sessionId);
+	}
+
+	private async endWhenReconnectKeepsFailing(
+		session: TelegramSessionRecord,
+		error: unknown,
+	): Promise<boolean> {
+		this.failingToReconnectSessionIds.add(session.session_id);
+		const failingCount = this.failingToReconnectSessionIds.size;
+		const total = this.activeSessionCount;
+		if (this.isMostlyFailing(failingCount, total)) {
+			this.logAtMostEvery(
+				"most-reconnects-failed",
+				REPEATED_LOG_INTERVAL_MS,
+				"warn",
+				`[Watchdog] ${failingCount}/${total} sessions failed to reconnect — likely a network issue, skipping eviction`,
+			);
+			for (const sessionId of this.failingToReconnectSessionIds) this.pauseFailureRun(sessionId);
+			return false;
+		}
+
+		const failureRun = this.countFailedCheck(session.session_id, Date.now());
+
+		if (
+			failureRun.failingMilliseconds < REVOKE_AFTER_FAILING_MS ||
+			failureRun.failedChecks < REVOKE_AFTER_FAILED_RECONNECTS
+		) {
+			return false;
+		}
+
+		await TelegramClientService.invalidate(
+			session.session_id,
+			SessionDisconnectReason.fromError(error, false),
+			{
+				trigger: SessionEndTrigger.RECONNECT,
+				failingSince: new Date(failureRun.firstFailedAt).toISOString(),
+				error,
+			},
+		);
+		this.lastEmittedReason.delete(session.session_id);
+		this.forgetReconnectFailures(session.session_id);
+		return true;
 	}
 
 	/**
