@@ -1,4 +1,4 @@
-import { Api } from "teleproto";
+import { Api, errors } from "teleproto";
 import { eq, and, inArray } from "drizzle-orm";
 import { TelegramClientService } from "./TelegramClientService";
 import { TelegramUtils, type SessionProblemKind } from "./TelegramUtils";
@@ -69,7 +69,11 @@ const CREDENTIAL_MAX_RETRIES = 2;
 const CREDENTIAL_RETRY_DELAY_MS = 5_000;
 
 /** Result of a single authorization probe. */
-type ProbeOutcome = "authorized" | "credential_error" | "transient_error";
+type ProbeOutcome =
+	| "authorized"
+	| "credential_error"
+	| "transient_error"
+	| "rate_limited";
 
 interface SessionInfo {
 	id: bigint;
@@ -88,6 +92,8 @@ export class TelegramSessionWatchdog {
 	private readonly serverPositions = new Map<string, number>();
 
 	private readonly probeErrors = new Map<string, unknown>();
+
+	private readonly rateLimitedUntil = new Map<string, number>();
 
 	private readonly sessionsUnderConfirmation = new Set<string>();
 
@@ -184,7 +190,7 @@ export class TelegramSessionWatchdog {
 			this.failureRuns.delete(sessionId);
 			this.lastEmittedReason.delete(sessionId);
 		}
-		// transient_error → inconclusive; leave state for the next tick
+		// transient_error and rate_limited → inconclusive; leave state for the next tick
 	}
 
 	private async handleReportedProblem(
@@ -257,11 +263,11 @@ export class TelegramSessionWatchdog {
 	 * even after the underlying connection recovered. A direct `updates.GetState`
 	 * invoke reflects the live state every time.
 	 *
-	 * Errors are split into two classes: credential errors (401 /
+	 * Errors are split into three classes: credential errors (401 /
 	 * AUTH_KEY_DUPLICATED — a definitive verdict from Telegram, the network
-	 * round-trip itself worked) and transient errors (timeouts, flood,
-	 * network) which are absorbed by the majority-failure circuit breaker
-	 * in the caller.
+	 * round-trip itself worked), rate limits (a flood wait, which is never a
+	 * failure) and transient errors (timeouts, network) which are absorbed by
+	 * the majority-failure circuit breaker in the caller.
 	 */
 	private async probeSession(
 		sessionId: string,
@@ -276,6 +282,10 @@ export class TelegramSessionWatchdog {
 			this.serverPositions.set(sessionId, state.pts);
 			return "authorized";
 		} catch (error) {
+			if (error instanceof errors.FloodWaitError) {
+				this.rateLimitedUntil.set(sessionId, Date.now() + error.seconds * 1000);
+				return "rate_limited";
+			}
 			this.probeErrors.set(sessionId, error);
 			return TelegramUtils.isCredentialError(error)
 				? "credential_error"
@@ -296,8 +306,9 @@ export class TelegramSessionWatchdog {
 		let outcome: ProbeOutcome = "credential_error";
 		for (let retry = 1; retry <= CREDENTIAL_MAX_RETRIES; retry++) {
 			await this.sleep(CREDENTIAL_RETRY_DELAY_MS);
+			if (this.isRateLimited(sessionId)) return "rate_limited";
 			outcome = await this.probeSession(sessionId, client);
-			if (outcome === "authorized") break;
+			if (outcome === "authorized" || outcome === "rate_limited") break;
 		}
 		return outcome;
 	}
@@ -327,6 +338,10 @@ export class TelegramSessionWatchdog {
 		const pooledIds = TelegramClientService.getPooledSessionIds();
 		if (pooledIds.length === 0) return;
 
+		for (const sessionId of this.rateLimitedUntil.keys()) {
+			if (!pooledIds.includes(sessionId)) this.rateLimitedUntil.delete(sessionId);
+		}
+
 		const results = new Map<string, ProbeOutcome>();
 
 		// Probe all sessions concurrently. Each check is an MTProto round-trip,
@@ -337,7 +352,17 @@ export class TelegramSessionWatchdog {
 				const client = TelegramClientService.getFromPool(sessionId);
 				if (!client) return;
 
-				results.set(sessionId, await this.probeSession(sessionId, client));
+				if (this.isRateLimited(sessionId)) {
+					this.pauseFailureRun(sessionId);
+					return;
+				}
+
+				const outcome = await this.probeSession(sessionId, client);
+				if (outcome === "rate_limited") {
+					this.pauseFailureRun(sessionId);
+					return;
+				}
+				results.set(sessionId, outcome);
 			}),
 		);
 
@@ -427,6 +452,16 @@ export class TelegramSessionWatchdog {
 				);
 			}
 		}
+	}
+
+	private isRateLimited(sessionId: string): boolean {
+		const limitedUntil = this.rateLimitedUntil.get(sessionId);
+		return limitedUntil !== undefined && Date.now() < limitedUntil;
+	}
+
+	private pauseFailureRun(sessionId: string): void {
+		const failureRun = this.failureRuns.get(sessionId);
+		if (failureRun) failureRun.lastCountedAt = undefined;
 	}
 
 	private pauseFailureRuns(results: Map<string, ProbeOutcome>): void {

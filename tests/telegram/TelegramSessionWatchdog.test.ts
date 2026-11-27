@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { Api } from "teleproto";
+import { Api, errors } from "teleproto";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { DrizzleQueryError } from "drizzle-orm";
 import type { SQL } from "drizzle-orm";
@@ -1470,5 +1470,144 @@ describe("TelegramSessionWatchdog with the real event handler wrapper", () => {
 			"SESSION_REVOKED",
 			expect.objectContaining({ trigger: "invoke:messages.SendMessage" }),
 		);
+	});
+});
+
+describe("TelegramSessionWatchdog rate limited probes", () => {
+	let watchdog: TelegramSessionWatchdog;
+
+	function floodWait(seconds: number): Error {
+		return new errors.FloodWaitError({ request: new Api.updates.GetState(), capture: seconds });
+	}
+
+	function spyOnProbes() {
+		return vi.spyOn(
+			watchdog as unknown as { probeSession: () => Promise<unknown> },
+			"probeSession",
+		);
+	}
+
+	async function runTickAfterSeconds(seconds: number): Promise<void> {
+		await vi.advanceTimersByTimeAsync(seconds * 1000);
+		await runTick(watchdog);
+	}
+
+	beforeEach(() => {
+		prepareWatchdogEnvironment();
+		watchdog = new TelegramSessionWatchdog();
+		vi.spyOn(console, "warn").mockImplementation(() => {});
+	});
+
+	afterEach(() => {
+		vi.useRealTimers();
+		vi.restoreAllMocks();
+	});
+
+	it("does not probe a session during the seconds Telegram asked it to wait, then probes it again", async () => {
+		const session = addSession("limited", 100, 100);
+		session.probeError = floodWait(200);
+		const probeSession = spyOnProbes();
+
+		await runTick(watchdog);
+		session.probeError = undefined;
+		for (let minute = 0; minute < 3; minute++) await runTickAfterSeconds(60);
+		await runTickAfterSeconds(19);
+
+		expect(probeSession).toHaveBeenCalledTimes(1);
+		expect(invalidate).not.toHaveBeenCalled();
+		expect(notify).not.toHaveBeenCalled();
+
+		await runTickAfterSeconds(2);
+
+		expect(probeSession).toHaveBeenCalledTimes(2);
+		expect(invalidate).not.toHaveBeenCalled();
+		expect(notify).not.toHaveBeenCalled();
+	});
+
+	it("ends nobody for a session that keeps answering with a rate limit", async () => {
+		addSession("limited", 100, 100).probeError = floodWait(30);
+
+		for (let check = 0; check < 40; check++) await runTickAfterSeconds(10);
+
+		expect(invalidate).not.toHaveBeenCalled();
+		expect(notify).not.toHaveBeenCalled();
+	});
+
+	it("adds neither failing time nor checks to a failure run while the session is rate limited", async () => {
+		const session = addSession("flaky", 100, 100);
+		session.probeError = new Error("authorization probe timed out");
+		for (let check = 0; check < 5; check++) await runTickAfterSeconds(10);
+		session.probeError = floodWait(100);
+		await runTickAfterSeconds(10);
+		session.probeError = new Error("authorization probe timed out");
+		for (let check = 0; check < 21; check++) await runTickAfterSeconds(10);
+
+		expect(invalidate).not.toHaveBeenCalled();
+
+		for (let check = 0; check < 3; check++) await runTickAfterSeconds(10);
+		for (let check = 0; check < 4; check++) await runTickAfterSeconds(10);
+
+		expect(invalidate).toHaveBeenCalledTimes(1);
+		expect(invalidate).toHaveBeenCalledWith("flaky", "no_response", expect.anything());
+	});
+
+	it("leaves a rate limited session out of both the failed and the total count of the majority rule", async () => {
+		addSession("limited", 100, 100).probeError = floodWait(100_000);
+		addSession("failing", 100, 100).probeError = new Error("authorization probe timed out");
+		addSession("healthy", 100, 100);
+
+		for (let check = 0; check < 19; check++) await runTickAfterSeconds(10);
+
+		expect(invalidate).toHaveBeenCalledTimes(1);
+		expect(invalidate).toHaveBeenCalledWith("failing", "no_response", expect.anything());
+	});
+
+	it("does not end a session as stalled during a rate limit and counts the five minutes again from the first fresh position after it", async () => {
+		const session = addSession("limited", 500, 100);
+		session.probeError = floodWait(400);
+
+		await runTick(watchdog);
+		session.probeError = undefined;
+		for (let minute = 0; minute < 6; minute++) await runTickAfterSeconds(60);
+
+		expect(invalidate).not.toHaveBeenCalled();
+
+		await runTickAfterSeconds(60);
+		for (let minute = 0; minute < 4; minute++) await runTickAfterSeconds(60);
+
+		expect(invalidate).not.toHaveBeenCalled();
+
+		await runTickAfterSeconds(60);
+
+		expect(invalidate).toHaveBeenCalledTimes(1);
+		expect(invalidate).toHaveBeenCalledWith(
+			"limited",
+			"receiving_updates_stalled",
+			expect.objectContaining({ trigger: "stalled" }),
+		);
+	});
+
+	it("does not take a rate limit answered during the credential reprobe for a credential error", async () => {
+		const session = addSession("revoked", 100, 100);
+		session.probeError = Object.assign(new Error("RPCError 401: SESSION_REVOKED"), {
+			errorMessage: "SESSION_REVOKED",
+			code: 401,
+		});
+		const probeSession = spyOnProbes();
+
+		const tick = runTick(watchdog);
+		await vi.advanceTimersByTimeAsync(4_000);
+		session.probeError = floodWait(60);
+		await vi.advanceTimersByTimeAsync(2_000);
+		session.probeError = Object.assign(new Error("RPCError 401: SESSION_REVOKED"), {
+			errorMessage: "SESSION_REVOKED",
+			code: 401,
+		});
+		await vi.advanceTimersByTimeAsync(20_000);
+		await tick;
+
+		expect(probeSession).toHaveBeenCalledTimes(2);
+		expect(invalidate).not.toHaveBeenCalled();
+		expect(notify).not.toHaveBeenCalled();
 	});
 });
