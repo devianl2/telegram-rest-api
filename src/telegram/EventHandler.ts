@@ -2,7 +2,6 @@ import { Api, TelegramClient } from "teleproto";
 import { Raw } from "teleproto/events";
 import { UpdateConnectionState } from "teleproto/network";
 import bigInt from "big-integer";
-import { createHash } from "node:crypto";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
@@ -131,7 +130,7 @@ export class EventHandler {
 		this.client = client;
 		this.telegramUserId = telegramUserId;
 		this.sessionId = sessionId;
-		this.sessionHash = createHash("sha256").update(sessionId, "utf8").digest("hex");
+		this.sessionHash = TelegramUtils.hashSession(sessionId);
 	}
 
 	async start(): Promise<void> {

@@ -1,5 +1,6 @@
 import Fastify, { FastifyInstance } from "fastify";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createHash } from "node:crypto";
 import { inspect } from "node:util";
 import { DrizzleQueryError } from "drizzle-orm";
 import { Api } from "teleproto";
@@ -83,6 +84,44 @@ describe("POST /messages/SendMessage session guard", () => {
 		);
 		expect(initialize).not.toHaveBeenCalled();
 		expect(invoke).not.toHaveBeenCalled();
+	});
+
+	it("logs one line with the session hash prefix and never the session string when the session is not found", async () => {
+		const sessionId = "distinctive-session-string-7c1d";
+		const sessionHashPrefix = createHash("sha256").update(sessionId, "utf8").digest("hex").slice(0, 12);
+		vi.spyOn(TelegramClientService, "isPooled").mockReturnValue(false);
+		vi.spyOn(TelegramClientService, "findSessionRecord").mockResolvedValue(null);
+		const consoleWarn = vi.spyOn(console, "warn").mockImplementation(() => {});
+		const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+
+		const response = await app.inject({
+			method: "POST",
+			url: "/messages/SendMessage",
+			payload: { sessionId, peer: "456", message: "hello" },
+		});
+
+		expect(response.statusCode).toBe(401);
+		expect(consoleWarn).toHaveBeenCalledTimes(1);
+		expect(consoleError).not.toHaveBeenCalled();
+		const loggedText = inspect(consoleWarn.mock.calls, { depth: 5 });
+		expect(loggedText).toContain(sessionHashPrefix);
+		expect(loggedText).not.toContain(sessionId);
+	});
+
+	it("writes no session-not-found log when the session exists", async () => {
+		const { clientService } = fakeClientService();
+		vi.spyOn(TelegramClientService, "isPooled").mockReturnValue(false);
+		vi.spyOn(TelegramClientService, "findSessionRecord").mockResolvedValue({
+			callback_url: "https://example.com/callback",
+			telegram_user_id: "42",
+		});
+		vi.spyOn(TelegramClientService, "initialize").mockResolvedValue(clientService);
+		const consoleWarn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+		const response = await sendMessage();
+
+		expect(response.statusCode).toBe(200);
+		expect(consoleWarn).not.toHaveBeenCalled();
 	});
 
 	it("answers 503 without the session string when the session lookup fails in the database", async () => {

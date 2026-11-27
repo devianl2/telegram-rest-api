@@ -1,5 +1,6 @@
 import { FastifyInstance } from "fastify";
 import { TelegramClientService } from "../telegram/TelegramClientService";
+import { TelegramUtils } from "../telegram/TelegramUtils";
 
 export abstract class BaseRoute {
 	abstract register(fastify: FastifyInstance): Promise<void>;
@@ -26,6 +27,9 @@ export abstract class BaseRoute {
 				},
 			);
 			if (!sessionRecord) {
+				console.warn(
+					`[BaseRoute] Session not found session=${TelegramUtils.hashSession(sessionId).slice(0, 12)}`,
+				);
 				throw Object.assign(
 					new Error("Session not found on this server. Please reconnect the channel."),
 					{ code: 401 },

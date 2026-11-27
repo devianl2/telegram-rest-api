@@ -3,6 +3,7 @@ import { CustomFile } from "teleproto/client/uploads";
 import { strippedPhotoToJpg } from "teleproto/Utils";
 import bigInt from "big-integer";
 import mime from "mime-types";
+import { createHash } from "node:crypto";
 
 export type MediaType = "photo" | "video" | "file" | "voice";
 
@@ -95,6 +96,10 @@ async function buildMentionEntity(
 }
 
 export class TelegramUtils {
+	static hashSession(sessionId: string): string {
+		return createHash("sha256").update(sessionId, "utf8").digest("hex");
+	}
+
 	static withTimeout<T>(
 		promise: Promise<T>,
 		ms: number,

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createHash } from "node:crypto";
 import bigInt from "big-integer";
 import { Api, TelegramClient } from "teleproto";
 import { TelegramUtils } from "../../src/telegram/TelegramUtils";
@@ -143,5 +144,15 @@ describe("TelegramUtils.pickPhotoSize", () => {
 			type: "c",
 			jpeg: bytes,
 		});
+	});
+});
+
+describe("TelegramUtils.hashSession", () => {
+	it("returns the sha256 hex digest of the session string", () => {
+		const sessionId = "some-session-string";
+
+		expect(TelegramUtils.hashSession(sessionId)).toBe(
+			createHash("sha256").update(sessionId, "utf8").digest("hex"),
+		);
 	});
 });
