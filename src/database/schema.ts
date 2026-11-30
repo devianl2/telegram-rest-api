@@ -28,6 +28,7 @@ export const telegramSessions = pgTable("telegram_sessions", {
 	server_name: varchar("server_name", { length: 255 }).notNull(),
 	callback_url: text("callback_url").notNull(),
 	status: varchar("status", { length: 50 }).notNull(),
+	disconnect_reason: varchar("disconnect_reason", { length: 100 }),
 	created_at: timestamp("created_at", { precision: 3 })
 		.defaultNow()
 		.notNull(),

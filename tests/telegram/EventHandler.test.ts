@@ -1,7 +1,7 @@
 import bigInt from "big-integer";
 import Fastify from "fastify";
 import { createHash } from "node:crypto";
-import { Api, TelegramClient } from "teleproto";
+import { Api, errors, TelegramClient } from "teleproto";
 import { LogLevel } from "teleproto/extensions/Logger";
 import { StringSession } from "teleproto/sessions";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -1112,5 +1112,214 @@ describe("supergroup lookup", () => {
 
 		expect(updateManager.resolveChannel).toBe(originalResolveChannel);
 		expect(client.getInputEntity).toBe(originalGetInputEntity);
+	});
+});
+
+describe("session problems found on an API call", () => {
+	afterEach(() => {
+		vi.useRealTimers();
+		vi.restoreAllMocks();
+	});
+
+	function telegramError(errorMessage: string, code: number): Error {
+		return Object.assign(new Error(`RPCError ${code}: ${errorMessage}`), { errorMessage, code });
+	}
+
+	function sendMessageRequest(): Api.messages.SendMessage {
+		return new Api.messages.SendMessage({ peer: new Api.InputPeerSelf(), message: "hello" });
+	}
+
+	async function startReportingHandler(answer: (request: unknown, dcId?: number) => Promise<unknown>) {
+		vi.useFakeTimers();
+		vi.spyOn(console, "log").mockImplementation(() => {});
+		vi.spyOn(console, "warn").mockImplementation(() => {});
+		const { client } = createOfflineClient(() => emptyDialogs);
+		const invoke = vi.fn((request: unknown, dcId?: number) =>
+			request instanceof Api.messages.GetDialogs ? Promise.resolve(emptyDialogs) : answer(request, dcId),
+		);
+		client.invoke = invoke as never;
+		const reportSessionProblem = vi.fn();
+		const handler = new EventHandler(client, "7920216818", "session-1", reportSessionProblem);
+		const started = handler.start();
+		await vi.advanceTimersByTimeAsync(5000);
+		await started;
+		return { client, handler, invoke, reportSessionProblem };
+	}
+
+	it("reports a logged out session once with the request name and hands the caller the same rejection", async () => {
+		const error = telegramError("SESSION_REVOKED", 401);
+		const { client, handler, reportSessionProblem } = await startReportingHandler(() => Promise.reject(error));
+
+		const rejection = await client.invoke(sendMessageRequest()).catch((caught: unknown) => caught);
+		await vi.advanceTimersByTimeAsync(0);
+
+		expect(rejection).toBe(error);
+		expect(reportSessionProblem).toHaveBeenCalledTimes(1);
+		expect(reportSessionProblem).toHaveBeenCalledWith("logged_out", error, "messages.SendMessage");
+		handler.stop();
+	});
+
+	it("reports a frozen account", async () => {
+		const error = telegramError("FROZEN_METHOD_INVALID", 420);
+		const { client, handler, reportSessionProblem } = await startReportingHandler(() => Promise.reject(error));
+
+		const rejection = await client.invoke(sendMessageRequest()).catch((caught: unknown) => caught);
+		await vi.advanceTimersByTimeAsync(0);
+
+		expect(rejection).toBe(error);
+		expect(reportSessionProblem).toHaveBeenCalledWith("frozen", error, "messages.SendMessage");
+		handler.stop();
+	});
+
+	it("does not report an error that says nothing about the account", async () => {
+		const error = telegramError("PEER_ID_INVALID", 400);
+		const { client, handler, reportSessionProblem } = await startReportingHandler(() => Promise.reject(error));
+
+		await expect(client.invoke(sendMessageRequest())).rejects.toBe(error);
+		await vi.advanceTimersByTimeAsync(0);
+
+		expect(reportSessionProblem).not.toHaveBeenCalled();
+		handler.stop();
+	});
+
+	it("does not report a call that succeeds", async () => {
+		const { client, handler, reportSessionProblem } = await startReportingHandler(() => Promise.resolve({}));
+
+		await expect(client.invoke(sendMessageRequest())).resolves.toEqual({});
+		await vi.advanceTimersByTimeAsync(0);
+
+		expect(reportSessionProblem).not.toHaveBeenCalled();
+		handler.stop();
+	});
+
+	it("does not report a call sent to another data center", async () => {
+		const error = telegramError("SESSION_REVOKED", 401);
+		const { client, handler, invoke, reportSessionProblem } = await startReportingHandler(() =>
+			Promise.reject(error),
+		);
+
+		await expect(client.invoke(sendMessageRequest(), 2)).rejects.toBe(error);
+		await vi.advanceTimersByTimeAsync(0);
+
+		expect(invoke).toHaveBeenCalledWith(expect.any(Api.messages.SendMessage), 2);
+		expect(reportSessionProblem).not.toHaveBeenCalled();
+		handler.stop();
+	});
+
+	it("leaves no unhandled rejection behind when the call is rejected", async () => {
+		const unhandled = vi.fn();
+		process.on("unhandledRejection", unhandled);
+		const error = telegramError("SESSION_REVOKED", 401);
+		const { client, handler, reportSessionProblem } = await startReportingHandler(() => Promise.reject(error));
+
+		await client.invoke(sendMessageRequest()).catch(() => {});
+		await vi.advanceTimersByTimeAsync(1000);
+
+		expect(reportSessionProblem).toHaveBeenCalledTimes(1);
+		expect(unhandled).not.toHaveBeenCalled();
+		process.off("unhandledRejection", unhandled);
+		handler.stop();
+	});
+
+	it("keeps the caller's rejection when the report itself throws", async () => {
+		const unhandled = vi.fn();
+		process.on("unhandledRejection", unhandled);
+		const error = telegramError("SESSION_REVOKED", 401);
+		const { client, handler, reportSessionProblem } = await startReportingHandler(() => Promise.reject(error));
+		reportSessionProblem.mockImplementation(() => {
+			throw new Error("listener broke");
+		});
+
+		await expect(client.invoke(sendMessageRequest())).rejects.toBe(error);
+		await vi.advanceTimersByTimeAsync(1000);
+
+		expect(unhandled).not.toHaveBeenCalled();
+		process.off("unhandledRejection", unhandled);
+		handler.stop();
+	});
+
+	function floodWait(seconds: number): Error {
+		return new errors.FloodWaitError({ request: sendMessageRequest(), capture: seconds });
+	}
+
+	function rateLimitLines(warnSpy: ReturnType<typeof vi.spyOn>): string[] {
+		return warnSpy.mock.calls.map(([line]) => String(line)).filter((line) => line.includes("Rate limited"));
+	}
+
+	it("logs one line with the user, the request and the seconds when a call is rate limited, and hands the caller the same rejection", async () => {
+		const error = floodWait(200);
+		const { client, handler, reportSessionProblem } = await startReportingHandler(() => Promise.reject(error));
+		const warnSpy = vi.spyOn(console, "warn");
+
+		const rejection = await client.invoke(sendMessageRequest()).catch((caught: unknown) => caught);
+		await vi.advanceTimersByTimeAsync(0);
+
+		expect(rejection).toBe(error);
+		expect(rateLimitLines(warnSpy)).toEqual([
+			"[EventHandler] Rate limited user=7920216818 request=messages.SendMessage seconds=200",
+		]);
+		expect(JSON.stringify(warnSpy.mock.calls)).not.toContain("session-1");
+		expect(reportSessionProblem).not.toHaveBeenCalled();
+		handler.stop();
+	});
+
+	it("logs a line for each rate limited call", async () => {
+		const { client, handler } = await startReportingHandler(() => Promise.reject(floodWait(90)));
+		const warnSpy = vi.spyOn(console, "warn");
+
+		await client.invoke(sendMessageRequest()).catch(() => {});
+		await client.invoke(sendMessageRequest()).catch(() => {});
+		await vi.advanceTimersByTimeAsync(0);
+
+		expect(rateLimitLines(warnSpy)).toHaveLength(2);
+		handler.stop();
+	});
+
+	it("logs no rate limit line for a call sent to another data center", async () => {
+		const { client, handler } = await startReportingHandler(() => Promise.reject(floodWait(200)));
+		const warnSpy = vi.spyOn(console, "warn");
+
+		await client.invoke(sendMessageRequest(), 2).catch(() => {});
+		await vi.advanceTimersByTimeAsync(0);
+
+		expect(rateLimitLines(warnSpy)).toHaveLength(0);
+		handler.stop();
+	});
+
+	it("logs no rate limit line for an error that is not a rate limit", async () => {
+		const { client, handler } = await startReportingHandler(() =>
+			Promise.reject(telegramError("PEER_ID_INVALID", 400)),
+		);
+		const warnSpy = vi.spyOn(console, "warn");
+
+		await client.invoke(sendMessageRequest()).catch(() => {});
+		await vi.advanceTimersByTimeAsync(0);
+
+		expect(rateLimitLines(warnSpy)).toHaveLength(0);
+		handler.stop();
+	});
+
+	it("logs no rate limit line for a 420 error that is not a FloodWaitError", async () => {
+		const { client, handler } = await startReportingHandler(() =>
+			Promise.reject(telegramError("FLOOD_WAIT_200", 420)),
+		);
+		const warnSpy = vi.spyOn(console, "warn");
+
+		await client.invoke(sendMessageRequest()).catch(() => {});
+		await vi.advanceTimersByTimeAsync(0);
+
+		expect(rateLimitLines(warnSpy)).toHaveLength(0);
+		handler.stop();
+	});
+
+	it("does not report a call made after the handler stopped", async () => {
+		const error = telegramError("SESSION_REVOKED", 401);
+		const { client, handler, reportSessionProblem } = await startReportingHandler(() => Promise.reject(error));
+
+		handler.stop();
+		await expect(client.invoke(sendMessageRequest())).rejects.toBe(error);
+		await vi.advanceTimersByTimeAsync(0);
+
+		expect(reportSessionProblem).not.toHaveBeenCalled();
 	});
 });

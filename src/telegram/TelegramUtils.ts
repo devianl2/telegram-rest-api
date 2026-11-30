@@ -1,8 +1,9 @@
-import { Api, TelegramClient, utils } from "teleproto";
+import { Api, TelegramClient, errors, utils } from "teleproto";
 import { CustomFile } from "teleproto/client/uploads";
 import { strippedPhotoToJpg } from "teleproto/Utils";
 import bigInt from "big-integer";
 import mime from "mime-types";
+import { createHash } from "node:crypto";
 
 export type MediaType = "photo" | "video" | "file" | "voice";
 
@@ -94,7 +95,36 @@ async function buildMentionEntity(
 	});
 }
 
+export type SessionProblemKind = "logged_out" | "frozen";
+
 export class TelegramUtils {
+	static loggableErrorMessage(error: unknown): string {
+		if (error instanceof Error && error.cause instanceof Error) return error.cause.message;
+		return error instanceof Error ? error.message : "unknown error";
+	}
+
+	static floodWaitSeconds(error: unknown): number | null {
+		return error instanceof errors.FloodWaitError ? error.seconds : null;
+	}
+
+	static classifySessionError(error: unknown): SessionProblemKind | null {
+		if (TelegramUtils.isCredentialError(error)) return "logged_out";
+		return TelegramUtils.telegramErrorCode(error) === "FROZEN_METHOD_INVALID" ? "frozen" : null;
+	}
+
+	static telegramErrorCode(error: unknown): string | null {
+		if (!(error instanceof Error) || !("errorMessage" in error)) return null;
+
+		const errorMessage = (error as Error & { errorMessage: unknown }).errorMessage;
+		return typeof errorMessage === "string" && /^[A-Z][A-Z0-9_]*$/.test(errorMessage)
+			? errorMessage
+			: null;
+	}
+
+	static hashSession(sessionId: string): string {
+		return createHash("sha256").update(sessionId, "utf8").digest("hex");
+	}
+
 	static withTimeout<T>(
 		promise: Promise<T>,
 		ms: number,
