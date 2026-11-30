@@ -3,6 +3,7 @@ import { eq, and, count } from "drizzle-orm";
 import { BaseRoute } from "../BaseRoute";
 import { SuccessResponse, ErrorResponse } from "../../http/ApiResponse";
 import { DatabaseClient } from "../../database/DatabaseClient";
+import { TelegramUtils } from "../../telegram/TelegramUtils";
 import { TelegramClientService } from "../../telegram/TelegramClientService";
 import { SessionStatus } from "../../database/constants/SessionStatus";
 import { ServerAuthMiddleware } from "../../http/middleware/ServerAuthMiddleware";
@@ -130,37 +131,29 @@ export class ServerRoute extends BaseRoute {
 			);
 
 			/**
-			 * Lists every session row owned by this server, each flagged with
-			 * whether its client is currently held in the pool.
+			 * Lists the hash of every active session row of all servers, the same
+			 * hash the callbacks carry. Never returns the raw session id.
 			 * Must stay read-only: never calls Telegram.
 			 */
 			protected_.post(
 				"/server/GetSessions",
 				async (_request: FastifyRequest, reply: FastifyReply) => {
-					const serverName = this.serverNameOr500(reply);
-					if (!serverName) return;
-
 					try {
 						const db = DatabaseClient.getInstance();
 
 						const rows = await db.execute((d) =>
 							d
-								.select({
-									sessionId: telegramSessions.session_id,
-									telegramUserId: telegramSessions.telegram_user_id,
-									telegramUsername: telegramSessions.telegram_username,
-									status: telegramSessions.status,
-									updatedAt: telegramSessions.updated_at,
-								})
+								.select({ sessionId: telegramSessions.session_id })
 								.from(telegramSessions)
-								.where(eq(telegramSessions.server_name, serverName)),
+								.where(eq(telegramSessions.status, SessionStatus.ACTIVE)),
 						);
 
 						new SuccessResponse(
-							rows.map((row) => ({
-								...row,
-								pooled: TelegramClientService.isPooled(row.sessionId),
-							})),
+							{
+								activeSessionHashes: rows.map((row) =>
+									TelegramUtils.hashSession(row.sessionId),
+								),
+							},
 							"Sessions retrieved successfully",
 						).send(reply);
 					} catch (error: unknown) {

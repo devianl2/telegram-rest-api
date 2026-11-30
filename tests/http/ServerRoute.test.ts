@@ -4,6 +4,7 @@ import { PgDialect } from "drizzle-orm/pg-core";
 import type { SQL } from "drizzle-orm";
 import { ServerRoute } from "../../src/routes/servers/ServerRoute";
 import { DatabaseClient } from "../../src/database/DatabaseClient";
+import { TelegramUtils } from "../../src/telegram/TelegramUtils";
 
 describe("GET /server/GetStatistics", () => {
 	const originalServerName = process.env.SERVER_NAME;
@@ -50,5 +51,70 @@ describe("GET /server/GetStatistics", () => {
 		const query = new PgDialect().sqlToQuery(countCondition!);
 		expect(query.sql).toContain('"status" =');
 		expect(query.params).toEqual(["active", "server-a"]);
+	});
+});
+
+describe("POST /server/GetSessions", () => {
+	const originalServerName = process.env.SERVER_NAME;
+	const originalApiKey = process.env.APPLICATION_API_KEY;
+	let app: FastifyInstance;
+	let listCondition: SQL | undefined;
+
+	const storedSessionIds = ["raw-session-id-of-server-a", "raw-session-id-of-server-b"];
+
+	beforeEach(async () => {
+		delete process.env.SERVER_NAME;
+		process.env.APPLICATION_API_KEY = "test-key";
+		listCondition = undefined;
+		const queryBuilder = {
+			select: () => queryBuilder,
+			from: () => queryBuilder,
+			where: (condition: SQL) => {
+				listCondition = condition;
+				return Promise.resolve(storedSessionIds.map((sessionId) => ({ sessionId })));
+			},
+		};
+		vi.spyOn(DatabaseClient, "getInstance").mockReturnValue({
+			execute: (operation: (database: unknown) => unknown) => operation(queryBuilder),
+		} as unknown as DatabaseClient);
+		app = Fastify();
+		await new ServerRoute().register(app);
+	});
+
+	afterEach(async () => {
+		await app.close();
+		vi.restoreAllMocks();
+		if (originalServerName === undefined) delete process.env.SERVER_NAME;
+		else process.env.SERVER_NAME = originalServerName;
+		if (originalApiKey === undefined) delete process.env.APPLICATION_API_KEY;
+		else process.env.APPLICATION_API_KEY = originalApiKey;
+	});
+
+	it("queries only active sessions with no server name condition", async () => {
+		const response = await app.inject({
+			method: "POST",
+			url: "/server/GetSessions",
+			headers: { "api-key": "test-key" },
+		});
+
+		expect(response.statusCode).toBe(200);
+		const query = new PgDialect().sqlToQuery(listCondition!);
+		expect(query.sql).toContain('"status" =');
+		expect(query.sql).not.toContain("server_name");
+		expect(query.params).toEqual(["active"]);
+	});
+
+	it("returns only the hash of each active session", async () => {
+		const response = await app.inject({
+			method: "POST",
+			url: "/server/GetSessions",
+			headers: { "api-key": "test-key" },
+		});
+
+		expect(response.json().data).toEqual({
+			activeSessionHashes: storedSessionIds.map((sessionId) => TelegramUtils.hashSession(sessionId)),
+		});
+		for (const sessionId of storedSessionIds) expect(response.body).not.toContain(sessionId);
+		expect(response.body).not.toContain("sessionId");
 	});
 });
