@@ -59,18 +59,21 @@ describe("POST /server/GetSessions", () => {
 	const originalApiKey = process.env.APPLICATION_API_KEY;
 	let app: FastifyInstance;
 	let listCondition: SQL | undefined;
+	let queryCount: number;
 
 	const storedSessionIds = ["raw-session-id-of-server-a", "raw-session-id-of-server-b"];
 
 	beforeEach(async () => {
-		delete process.env.SERVER_NAME;
+		process.env.SERVER_NAME = "server-a";
 		process.env.APPLICATION_API_KEY = "test-key";
 		listCondition = undefined;
+		queryCount = 0;
 		const queryBuilder = {
 			select: () => queryBuilder,
 			from: () => queryBuilder,
 			where: (condition: SQL) => {
 				listCondition = condition;
+				queryCount += 1;
 				return Promise.resolve(storedSessionIds.map((sessionId) => ({ sessionId })));
 			},
 		};
@@ -90,7 +93,7 @@ describe("POST /server/GetSessions", () => {
 		else process.env.APPLICATION_API_KEY = originalApiKey;
 	});
 
-	it("queries only active sessions with no server name condition", async () => {
+	it("queries only the active sessions of this server", async () => {
 		const response = await app.inject({
 			method: "POST",
 			url: "/server/GetSessions",
@@ -100,8 +103,21 @@ describe("POST /server/GetSessions", () => {
 		expect(response.statusCode).toBe(200);
 		const query = new PgDialect().sqlToQuery(listCondition!);
 		expect(query.sql).toContain('"status" =');
-		expect(query.sql).not.toContain("server_name");
-		expect(query.params).toEqual(["active"]);
+		expect(query.sql).toContain('"server_name" =');
+		expect(query.params).toEqual(["server-a", "active"]);
+	});
+
+	it("returns 500 without querying when SERVER_NAME is not set", async () => {
+		delete process.env.SERVER_NAME;
+
+		const response = await app.inject({
+			method: "POST",
+			url: "/server/GetSessions",
+			headers: { "api-key": "test-key" },
+		});
+
+		expect(response.statusCode).toBe(500);
+		expect(queryCount).toBe(0);
 	});
 
 	it("returns only the hash of each active session", async () => {

@@ -131,13 +131,16 @@ export class ServerRoute extends BaseRoute {
 			);
 
 			/**
-			 * Lists the hash of every active session row of all servers, the same
+			 * Lists the hash of every active session row of this server, the same
 			 * hash the callbacks carry. Never returns the raw session id.
 			 * Must stay read-only: never calls Telegram.
 			 */
 			protected_.post(
 				"/server/GetSessions",
 				async (_request: FastifyRequest, reply: FastifyReply) => {
+					const serverName = this.serverNameOr500(reply);
+					if (!serverName) return;
+
 					try {
 						const db = DatabaseClient.getInstance();
 
@@ -145,7 +148,12 @@ export class ServerRoute extends BaseRoute {
 							d
 								.select({ sessionId: telegramSessions.session_id })
 								.from(telegramSessions)
-								.where(eq(telegramSessions.status, SessionStatus.ACTIVE)),
+								.where(
+									and(
+										eq(telegramSessions.server_name, serverName),
+										eq(telegramSessions.status, SessionStatus.ACTIVE),
+									),
+								),
 						);
 
 						new SuccessResponse(
