@@ -92,11 +92,12 @@ export class S3UploadService {
 	 * Checks whether an object exists in S3.
 	 * Returns the public URL if it exists, or null if it does not.
 	 */
-	static async exists(key: string): Promise<string | null> {
+	static async exists(key: string, abortSignal?: AbortSignal): Promise<string | null> {
 		const client = this.getClient();
 		try {
 			await client.send(
 				new HeadObjectCommand({ Bucket: S3_BUCKET, Key: key }),
+				{ abortSignal },
 			);
 			return this.buildPublicUrl(key);
 		} catch {
@@ -112,12 +113,14 @@ export class S3UploadService {
 	 * @param fileName Basename of the file (e.g. `photo_123.jpg`)
 	 * @param contentType Optional MIME type (inferred from extension if omitted)
 	 * @param subPath  Optional sub-directory under S3_FOLDER_PATH (e.g. `123456/42`)
+	 * @param abortSignal Cancels the request; S3 stores a PUT only once the whole body arrived
 	 */
 	static async upload(
 		buffer: Buffer,
 		fileName: string,
 		contentType?: string,
 		subPath?: string,
+		abortSignal?: AbortSignal,
 	): Promise<string> {
 		const client = this.getClient();
 		const ext = fileName.split(".").pop()?.toLowerCase() ?? "bin";
@@ -136,6 +139,7 @@ export class S3UploadService {
 				Body: buffer,
 				ContentType: resolvedContentType,
 			}),
+			{ abortSignal },
 		);
 
 		return this.buildPublicUrl(key);
