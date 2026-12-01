@@ -92,7 +92,7 @@ export function sessionRedactor(sessionId: string): (text: string) => string {
 	return (text) => text.replace(pattern, replacement);
 }
 
-function envInt(name: string, fallback: number): number {
+export function envInt(name: string, fallback: number): number {
 	const value = parseInt(process.env[name] ?? "", 10);
 	return Number.isFinite(value) && value > 0 ? value : fallback;
 }
