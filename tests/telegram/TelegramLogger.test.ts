@@ -14,8 +14,7 @@ describe("TelegramLogger", () => {
 	});
 
 	it("writes a flood-wait sleep as a warning with the account label", () => {
-		const logger = new TelegramLogger();
-		logger.label = "user=42";
+		const logger = new TelegramLogger(() => "user=42");
 
 		logger.info("Sleeping for 12s on flood wait (Caused by messages.SendMedia)");
 

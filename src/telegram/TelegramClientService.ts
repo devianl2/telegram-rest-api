@@ -42,7 +42,9 @@ export class TelegramClientService implements TelegramClientInterface {
 	// ── Instance State ─────────────────────────────────────────────────
 
 	private readonly client: TelegramClient;
-	private readonly logger = new TelegramLogger();
+	private readonly logger = new TelegramLogger(() =>
+		this.telegramUserId ? `user=${this.telegramUserId}` : "",
+	);
 	private telegramUserId: string | undefined;
 
 	private constructor(
@@ -125,7 +127,6 @@ export class TelegramClientService implements TelegramClientInterface {
 
 		if (telegramUserId) {
 			client.telegramUserId = telegramUserId;
-			client.logger.label = `user=${telegramUserId}`;
 			TelegramClientService.startEventHandler(sessionId, client, telegramUserId);
 		}
 	}

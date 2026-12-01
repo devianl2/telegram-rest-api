@@ -11,9 +11,8 @@ const PROMOTED = [/on flood wait/, /Telegram is having internal issues/];
  * with the account they belong to.
  */
 export class TelegramLogger extends Logger {
-	label = "";
-
-	constructor() {
+	/** @param labelOf read per line, so the account shows once the client is pooled */
+	constructor(private readonly labelOf: () => string = () => "") {
 		super(LogLevel.ERROR);
 	}
 
@@ -27,7 +26,8 @@ export class TelegramLogger extends Logger {
 
 	private promote(message: string, error: unknown): boolean {
 		if (!PROMOTED.some((pattern) => pattern.test(message))) return false;
-		this.log(LogLevel.WARN, this.label ? `${this.label} ${message}` : message, error);
+		const label = this.labelOf();
+		this.log(LogLevel.WARN, label ? `${label} ${message}` : message, error);
 		return true;
 	}
 }

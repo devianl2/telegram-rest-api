@@ -232,14 +232,22 @@ describe("TelegramClientService logging identity", () => {
 		vi.spyOn(TelegramClient.prototype, "connect").mockResolvedValue(true);
 		const { TelegramLogger } = await import("../../src/telegram/TelegramLogger");
 
+		const log = vi.spyOn(console, "log").mockImplementation(() => {});
+		const floodLine = "Sleeping for 3s on flood wait (Caused by messages.SendMedia)";
+
 		const client = await TelegramClientService.initialize("");
 		const logger = client.getClient().logger as InstanceType<typeof TelegramLogger>;
 		expect(logger).toBeInstanceOf(TelegramLogger);
 		expect(TelegramClientService.telegramUserIdOf("session-x")).toBeUndefined();
+		logger.info(floodLine);
 
 		TelegramClientService.addToPool("session-x", client, "42");
+		logger.info(floodLine);
 
-		expect(logger.label).toBe("user=42");
+		const lines = log.mock.calls.map(([line]) => String(line)).filter((line) => line.includes("flood wait"));
+		expect(lines).toHaveLength(2);
+		expect(lines[0]).not.toContain("user=");
+		expect(lines[1]).toContain(`user=42 ${floodLine}`);
 		expect(TelegramClientService.telegramUserIdOf("session-x")).toBe("42");
 	});
 });
