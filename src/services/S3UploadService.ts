@@ -3,6 +3,7 @@ import {
 	PutObjectCommand,
 	HeadObjectCommand,
 } from "@aws-sdk/client-s3";
+import { envInt } from "../telegram/DownloadControl";
 
 const S3_BUCKET = process.env.S3_BUCKET ?? "";
 const S3_REGION = process.env.S3_REGION ?? "us-east-1";
@@ -43,6 +44,12 @@ export class S3UploadService {
 				credentials: {
 					accessKeyId: S3_ACCESS_KEY_ID,
 					secretAccessKey: S3_SECRET_ACCESS_KEY,
+				},
+				// The SDK sets no timeouts, so a hung call would hold a download slot until the job cap.
+				// socketTimeout is an inactivity timer on the socket; requestTimeout would cap a whole upload.
+				requestHandler: {
+					connectionTimeout: envInt("S3_CONNECT_TIMEOUT_MS", 5_000),
+					socketTimeout: envInt("S3_SOCKET_TIMEOUT_MS", 30_000),
 				},
 			};
 
