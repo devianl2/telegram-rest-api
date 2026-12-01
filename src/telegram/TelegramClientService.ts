@@ -10,6 +10,7 @@ import { SessionCallbackService } from "../services/SessionCallbackService";
 import { SessionDisconnectReason } from "./SessionDisconnectReason";
 import { messages, telegramSessions, tenantMessageState } from "../database/schema";
 import { TelegramUtils, type SessionProblemKind } from "./TelegramUtils";
+import { TelegramLogger } from "./TelegramLogger";
 
 const LOGOUT_DEADLINE_MS = 10_000;
 
@@ -55,6 +56,10 @@ export class TelegramClientService implements TelegramClientInterface {
 	// ── Instance State ─────────────────────────────────────────────────
 
 	private readonly client: TelegramClient;
+	private readonly logger = new TelegramLogger(() =>
+		this.telegramUserId ? `user=${this.telegramUserId}` : "",
+	);
+	private telegramUserId: string | undefined;
 
 	private constructor(
 		private readonly apiId: number,
@@ -73,13 +78,15 @@ export class TelegramClientService implements TelegramClientInterface {
 				connectionRetries: 2,
 				retryDelay: 5000,
 				maxConcurrentDownloads: 4,
+				baseLogger: this.logger,
 			},
 		);
 
 		// gramjs logs every connect / disconnect / reconnect step at info/warn.
 		// When a session gets stuck reconnecting (e.g. a contested auth key),
 		// this produced ~100k log lines per minute that were buffered on the
-		// heap and contributed to OOM. Restrict gramjs to errors only.
+		// heap and contributed to OOM. Restrict gramjs to errors only; the
+		// logger still lets flood-wait sleeps through (see TelegramLogger).
 		this.client.setLogLevel(LogLevel.ERROR);
 	}
 
@@ -133,6 +140,7 @@ export class TelegramClientService implements TelegramClientInterface {
 		TelegramClientService.pool.set(sessionId, client);
 
 		if (telegramUserId) {
+			client.telegramUserId = telegramUserId;
 			TelegramClientService.startEventHandler(sessionId, client, telegramUserId);
 		}
 	}
@@ -147,6 +155,11 @@ export class TelegramClientService implements TelegramClientInterface {
 		TelegramClientService.stopEventHandler(sessionId);
 		TelegramClientService.pool.delete(sessionId);
 		return true;
+	}
+
+	/** Names a session in logs without its session string, which is the auth key. */
+	static telegramUserIdOf(sessionId: string): string | undefined {
+		return TelegramClientService.pool.get(sessionId)?.telegramUserId;
 	}
 
 	/** Checks whether a session is currently held in the pool. */
