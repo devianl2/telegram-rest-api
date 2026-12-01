@@ -215,3 +215,31 @@ describe("TelegramClientService.findSessionRecord", () => {
 		expect(rowLimit).toBe(1);
 	});
 });
+
+describe("TelegramClientService logging identity", () => {
+	afterEach(() => {
+		vi.unstubAllEnvs();
+		vi.restoreAllMocks();
+		(TelegramClientService as any).pool.clear();
+		(TelegramClientService as any).eventHandlers.clear();
+		startedHandlers.length = 0;
+	});
+
+	it("gives the teleproto client the promoting logger, labelled with the account once pooled", async () => {
+		vi.stubEnv("TELEGRAM_API_ID", "1");
+		vi.stubEnv("TELEGRAM_API_HASH", "hash");
+		const { TelegramClient } = await import("teleproto");
+		vi.spyOn(TelegramClient.prototype, "connect").mockResolvedValue(true);
+		const { TelegramLogger } = await import("../../src/telegram/TelegramLogger");
+
+		const client = await TelegramClientService.initialize("");
+		const logger = client.getClient().logger as InstanceType<typeof TelegramLogger>;
+		expect(logger).toBeInstanceOf(TelegramLogger);
+		expect(TelegramClientService.telegramUserIdOf("session-x")).toBeUndefined();
+
+		TelegramClientService.addToPool("session-x", client, "42");
+
+		expect(logger.label).toBe("user=42");
+		expect(TelegramClientService.telegramUserIdOf("session-x")).toBe("42");
+	});
+});
