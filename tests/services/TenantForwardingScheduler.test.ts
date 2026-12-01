@@ -6,6 +6,7 @@ vi.hoisted(() => {
 });
 
 let selectDistinctResult: { session_id: bigint }[] = [];
+let sweepCondition: SQL | undefined;
 
 vi.mock("../../src/database/DatabaseClient", () => ({
 	DatabaseClient: {
@@ -15,7 +16,10 @@ vi.mock("../../src/database/DatabaseClient", () => ({
 					selectDistinct: () => ({
 						from: () => ({
 							innerJoin: () => ({
-								where: () => Promise.resolve(selectDistinctResult),
+								where: (condition: SQL) => {
+									sweepCondition = condition;
+									return Promise.resolve(selectDistinctResult);
+								},
 							}),
 						}),
 					}),
@@ -24,6 +28,8 @@ vi.mock("../../src/database/DatabaseClient", () => ({
 	},
 }));
 
+import { PgDialect } from "drizzle-orm/pg-core";
+import type { SQL } from "drizzle-orm";
 import { TenantForwardingScheduler } from "../../src/services/TenantForwardingScheduler";
 import { DeliveryDispatcher } from "../../src/services/DeliveryDispatcher";
 
@@ -54,6 +60,17 @@ describe("TenantForwardingScheduler (recovery sweeper)", () => {
 		expect(wakeSpy).toHaveBeenCalledWith(BigInt(1));
 		expect(wakeSpy).toHaveBeenCalledWith(BigInt(2));
 		expect(wakeSpy).toHaveBeenCalledWith(BigInt(3));
+	});
+
+	it("sweeps only the active sessions of this server", async () => {
+		vi.spyOn(DeliveryDispatcher, "wake").mockImplementation(() => {});
+
+		await (new TenantForwardingScheduler() as any)["sweep"]();
+
+		const query = new PgDialect().sqlToQuery(sweepCondition!);
+		expect(query.sql).toContain('"telegram_sessions"."server_name" =');
+		expect(query.sql).toContain('"telegram_sessions"."status" =');
+		expect(query.params).toEqual(expect.arrayContaining(["test-server", "active"]));
 	});
 
 	it("wakes nothing when no sessions have pending messages", async () => {

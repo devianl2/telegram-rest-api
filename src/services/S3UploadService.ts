@@ -3,6 +3,7 @@ import {
 	PutObjectCommand,
 	HeadObjectCommand,
 } from "@aws-sdk/client-s3";
+import { envInt } from "../telegram/DownloadControl";
 
 const S3_BUCKET = process.env.S3_BUCKET ?? "";
 const S3_REGION = process.env.S3_REGION ?? "us-east-1";
@@ -43,6 +44,12 @@ export class S3UploadService {
 				credentials: {
 					accessKeyId: S3_ACCESS_KEY_ID,
 					secretAccessKey: S3_SECRET_ACCESS_KEY,
+				},
+				// The SDK sets no timeouts, so a hung call would hold a download slot until the job cap.
+				// socketTimeout is an inactivity timer on the socket; requestTimeout would cap a whole upload.
+				requestHandler: {
+					connectionTimeout: envInt("S3_CONNECT_TIMEOUT_MS", 5_000),
+					socketTimeout: envInt("S3_SOCKET_TIMEOUT_MS", 30_000),
 				},
 			};
 
@@ -92,11 +99,12 @@ export class S3UploadService {
 	 * Checks whether an object exists in S3.
 	 * Returns the public URL if it exists, or null if it does not.
 	 */
-	static async exists(key: string): Promise<string | null> {
+	static async exists(key: string, abortSignal?: AbortSignal): Promise<string | null> {
 		const client = this.getClient();
 		try {
 			await client.send(
 				new HeadObjectCommand({ Bucket: S3_BUCKET, Key: key }),
+				{ abortSignal },
 			);
 			return this.buildPublicUrl(key);
 		} catch {
@@ -112,12 +120,14 @@ export class S3UploadService {
 	 * @param fileName Basename of the file (e.g. `photo_123.jpg`)
 	 * @param contentType Optional MIME type (inferred from extension if omitted)
 	 * @param subPath  Optional sub-directory under S3_FOLDER_PATH (e.g. `123456/42`)
+	 * @param abortSignal Cancels the request; S3 stores a PUT only once the whole body arrived
 	 */
 	static async upload(
 		buffer: Buffer,
 		fileName: string,
 		contentType?: string,
 		subPath?: string,
+		abortSignal?: AbortSignal,
 	): Promise<string> {
 		const client = this.getClient();
 		const ext = fileName.split(".").pop()?.toLowerCase() ?? "bin";
@@ -136,6 +146,7 @@ export class S3UploadService {
 				Body: buffer,
 				ContentType: resolvedContentType,
 			}),
+			{ abortSignal },
 		);
 
 		return this.buildPublicUrl(key);
