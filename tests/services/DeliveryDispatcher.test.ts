@@ -354,6 +354,18 @@ describe("DeliveryDispatcher.forwardNext", () => {
 		expect(trackedLimits).toEqual([1]);
 	});
 
+	it("looks the session up only while its row is active", async () => {
+		vi.spyOn(console, "warn").mockImplementation(() => {});
+
+		await (DeliveryDispatcher as any)["drainSession"](SESSION_ID);
+
+		expect(trackedSelectConditions).toHaveLength(1);
+		const condition = trackedSelectConditions[0];
+		expect(condition.sql).toContain('"telegram_sessions"."id" = $1');
+		expect(condition.sql).toContain('"telegram_sessions"."status" = $2');
+		expect(condition.params).toEqual([SESSION_ID, "active"]);
+	});
+
 	it("delivers a lower id that became visible after a higher id was delivered", async () => {
 		const downloadedRow = (id: number) => ({
 			id: BigInt(id),
