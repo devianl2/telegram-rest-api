@@ -241,3 +241,232 @@ describe("POST /messages/SendMessage voice notes", () => {
 		expect(invoke).not.toHaveBeenCalled();
 	});
 });
+
+describe("POST /messages/SendMessage time budget and step log", () => {
+	const sessionId = "distinctive-session-string-7c1e";
+	let app: FastifyInstance;
+	let log: ReturnType<typeof vi.spyOn>;
+	let warn: ReturnType<typeof vi.spyOn>;
+	const invoke = vi.fn();
+	const uploadFile = vi.fn();
+	const captureSentResult = vi.fn();
+
+	beforeEach(async () => {
+		vi.stubEnv("SEND_DEADLINE_MS", "50");
+		invoke.mockReset().mockResolvedValue({});
+		captureSentResult.mockReset().mockResolvedValue(undefined);
+		uploadFile
+			.mockReset()
+			.mockResolvedValue(new Api.InputFile({ id: BigInt(1) as never, parts: 1, name: "upload", md5Checksum: "" }));
+		vi.stubGlobal(
+			"fetch",
+			vi.fn().mockResolvedValue({
+				ok: true,
+				arrayBuffer: async () => new ArrayBuffer(37),
+				headers: new Headers({ "content-type": "image/png" }),
+			}),
+		);
+		log = vi.spyOn(console, "log").mockImplementation(() => {});
+		warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+		vi.spyOn(TelegramClientService, "isPooled").mockReturnValue(true);
+		vi.spyOn(TelegramClientService, "telegramUserIdOf").mockReturnValue("42");
+		vi.spyOn(TelegramClientService, "initialize").mockResolvedValue({
+			captureSentResult,
+			getClient: () => ({
+				getInputEntity: vi.fn().mockResolvedValue(new Api.InputPeerSelf()),
+				invoke,
+				uploadFile,
+			}),
+		} as unknown as TelegramClientService);
+
+		app = Fastify();
+		await new MessageRoute().register(app);
+	});
+
+	afterEach(async () => {
+		await app.close();
+		vi.unstubAllGlobals();
+		vi.unstubAllEnvs();
+		vi.restoreAllMocks();
+	});
+
+	function sendPhoto() {
+		return app.inject({
+			method: "POST",
+			url: "/messages/SendMessage",
+			payload: { sessionId, peer: "9154525", message: "help check", photos: ["https://s3.test/a.png"] },
+		});
+	}
+
+	function logged(): string {
+		return [...log.mock.calls, ...warn.mock.calls].map(([line]: unknown[]) => String(line)).join("\n");
+	}
+
+	it("answers 504 with a may-have-been-sent message when SendMedia never answers", async () => {
+		invoke.mockReturnValue(new Promise(() => {}));
+
+		const response = await sendPhoto();
+
+		expect(response.statusCode).toBe(504);
+		expect(response.json().message).toContain("still in SendMedia");
+		expect(response.json().message).toContain("may have been sent");
+	});
+
+	it("does not call SendMedia when the upload finishes after the deadline", async () => {
+		let finishUpload: (file: unknown) => void = () => {};
+		uploadFile.mockReturnValue(new Promise((resolve) => { finishUpload = resolve; }));
+
+		const response = await sendPhoto();
+		finishUpload(new Api.InputFile({ id: BigInt(1) as never, parts: 1, name: "upload", md5Checksum: "" }));
+		await new Promise((resolve) => setTimeout(resolve, 10));
+
+		expect(response.statusCode).toBe(504);
+		expect(response.json().message).toContain("still in upload");
+		expect(invoke).not.toHaveBeenCalled();
+	});
+
+	it("still records a message that Telegram accepted after the deadline", async () => {
+		let finishSend: (result: unknown) => void = () => {};
+		invoke.mockReturnValue(new Promise((resolve) => { finishSend = resolve; }));
+
+		const response = await sendPhoto();
+		finishSend({ updates: [] });
+		await new Promise((resolve) => setTimeout(resolve, 10));
+
+		expect(response.statusCode).toBe(504);
+		expect(captureSentResult).toHaveBeenCalledTimes(1);
+	});
+
+	it("still records a text message that Telegram accepted after the deadline", async () => {
+		let finishSend: (result: unknown) => void = () => {};
+		invoke.mockReturnValue(new Promise((resolve) => { finishSend = resolve; }));
+
+		const response = await app.inject({
+			method: "POST",
+			url: "/messages/SendMessage",
+			payload: { sessionId, peer: "9154525", message: "hello" },
+		});
+		finishSend({ updates: [] });
+		await new Promise((resolve) => setTimeout(resolve, 10));
+
+		expect(response.statusCode).toBe(504);
+		expect(captureSentResult).toHaveBeenCalledTimes(1);
+	});
+
+	it("cancels the S3 fetch at the deadline", async () => {
+		await sendPhoto();
+
+		expect(fetch).toHaveBeenCalledWith("https://s3.test/a.png", { signal: expect.any(AbortSignal) });
+		const { signal } = vi.mocked(fetch).mock.calls[0][1] as { signal: AbortSignal };
+		expect(signal.aborted).toBe(false);
+	});
+
+	it("sends the first voice note and skips the second once the deadline passes during it", async () => {
+		let finishSecondUpload: (file: unknown) => void = () => {};
+		uploadFile
+			.mockResolvedValueOnce(new Api.InputFile({ id: BigInt(1) as never, parts: 1, name: "upload", md5Checksum: "" }))
+			.mockReturnValueOnce(new Promise((resolve) => { finishSecondUpload = resolve; }));
+
+		const response = await app.inject({
+			method: "POST",
+			url: "/messages/SendMessage",
+			payload: { sessionId, peer: "9154525", voices: ["https://s3.test/a.oga", "https://s3.test/b.oga"] },
+		});
+		finishSecondUpload(new Api.InputFile({ id: BigInt(2) as never, parts: 1, name: "upload", md5Checksum: "" }));
+		await new Promise((resolve) => setTimeout(resolve, 10));
+
+		expect(response.statusCode).toBe(504);
+		expect(response.json().message).toContain("still in upload 2/2");
+		expect(invoke).toHaveBeenCalledTimes(1);
+		expect(captureSentResult).toHaveBeenCalledTimes(1);
+		expect(log.mock.calls.map(([line]: unknown[]) => String(line))).toContain(
+			"[Send] user=42 peer=9154525 step=SendMedia 1/2 start",
+		);
+	});
+
+	it("keeps a presigned URL's query out of a failed fetch", async () => {
+		vi.mocked(fetch).mockResolvedValue({ ok: false, status: 403, statusText: "Forbidden" } as Response);
+
+		const response = await app.inject({
+			method: "POST",
+			url: "/messages/SendMessage",
+			payload: { sessionId, peer: "9154525", photos: ["https://s3.test/a.png?X-Amz-Signature=secret-sig"] },
+		});
+
+		expect(response.statusCode).toBe(400);
+		expect(response.json().message).toContain('"https://s3.test/a.png"');
+		expect(response.body).not.toContain("secret-sig");
+		expect(logged()).not.toContain("secret-sig");
+	});
+
+	it("logs entity building as a step when the caption carries entities", async () => {
+		const response = await app.inject({
+			method: "POST",
+			url: "/messages/SendMessage",
+			payload: {
+				sessionId,
+				peer: "9154525",
+				message: "help check",
+				entities: [{ type: "bold", offset: 0, length: 4 }],
+				photos: ["https://s3.test/a.png"],
+			},
+		});
+
+		expect(response.statusCode).toBe(200);
+		expect(log.mock.calls.map(([line]: unknown[]) => String(line))).toContain(
+			"[Send] user=42 peer=9154525 step=entities start",
+		);
+	});
+
+	it("logs each step of a photo send with the account and chat, never the session string", async () => {
+		const response = await sendPhoto();
+
+		expect(response.statusCode).toBe(200);
+		const lines = log.mock.calls.map(([line]: unknown[]) => String(line));
+		for (const step of ["resolve", "fetch", "upload", "SendMedia", "capture"]) {
+			expect(lines).toContain(`[Send] user=42 peer=9154525 step=${step} start`);
+		}
+		expect(lines).toContainEqual(expect.stringMatching(/step=fetch done \d+ms bytes=37$/));
+		expect(logged()).not.toContain(sessionId);
+	});
+
+	it("keeps a text send out of the step log", async () => {
+		const response = await app.inject({
+			method: "POST",
+			url: "/messages/SendMessage",
+			payload: { sessionId, peer: "9154525", message: "hello" },
+		});
+
+		expect(response.statusCode).toBe(200);
+		expect(log).not.toHaveBeenCalled();
+	});
+
+	it("names album parts in the step log", async () => {
+		invoke.mockImplementation(async (request: unknown) =>
+			request instanceof Api.messages.UploadMedia
+				? new Api.MessageMediaPhoto({
+						photo: new Api.Photo({
+							id: BigInt(1) as never,
+							accessHash: BigInt(2) as never,
+							fileReference: Buffer.alloc(0),
+							date: 0,
+							sizes: [],
+							dcId: 5,
+						}),
+					})
+				: {},
+		);
+
+		const response = await app.inject({
+			method: "POST",
+			url: "/messages/SendMessage",
+			payload: { sessionId, peer: "9154525", photos: ["https://s3.test/a.png", "https://s3.test/b.png"] },
+		});
+
+		expect(response.statusCode).toBe(200);
+		const lines = log.mock.calls.map(([line]: unknown[]) => String(line));
+		for (const step of ["fetch 1/2", "fetch 2/2", "upload 2/2", "UploadMedia 1/2", "SendMultiMedia"]) {
+			expect(lines).toContain(`[Send] user=42 peer=9154525 step=${step} start`);
+		}
+	});
+});

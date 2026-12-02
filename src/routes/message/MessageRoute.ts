@@ -26,6 +26,8 @@ import {
 	RawMessageEntity,
 } from "../../telegram/TelegramUtils";
 import { S3UploadService } from "../../services/S3UploadService";
+import { TelegramClientService } from "../../telegram/TelegramClientService";
+import { SendTrace, sendDeadlineMs } from "../../telegram/SendTrace";
 
 /** DocumentAttributeAudio.duration is an int32; teleproto throws on anything larger. */
 const MAX_VOICE_DURATION = 2147483647;
@@ -462,8 +464,15 @@ export class MessageRoute extends BaseRoute {
 					duration: Math.round(voiceDurations[index] ?? 0),
 				}));
 
+				const trace = new SendTrace(
+					// Whitespace replaced so a crafted peer cannot start a fake log line.
+					`user=${TelegramClientService.telegramUserIdOf(sessionId) ?? "unpooled"} peer=${String(peer).replace(/\s/g, "_")}${topMsgId ? ` topic=${topMsgId}` : ""}`,
+					sendDeadlineMs(),
+					visualMedia.length + docMedia.length + voiceMedia.length > 0,
+				);
+
 				try {
-					const results = await this.withTelegramSession(
+					const results = await trace.run(() => this.withTelegramSession(
 						sessionId,
 						async (clientService) => {
 							const tc = clientService.getClient();
@@ -473,15 +482,19 @@ export class MessageRoute extends BaseRoute {
 							// On a fresh process start the cache is empty; calling getDialogs
 							// populates it. We attempt resolution first (fast path), and only
 							// fetch dialogs if it fails (slow path, once per missing peer).
-							let resolvedPeer: Awaited<ReturnType<typeof tc.getInputEntity>>;
-							try {
-								resolvedPeer = await tc.getInputEntity(peer);
-							} catch {
-								await tc.getDialogs({ limit: 200 });
-								resolvedPeer = await tc.getInputEntity(peer);
-							}
+							const resolvedPeer = await trace.step("resolve", async () => {
+								try {
+									return await tc.getInputEntity(peer);
+								} catch {
+									await tc.getDialogs({ limit: 200 });
+									return tc.getInputEntity(peer);
+								}
+							});
 
-							const entities = await TelegramUtils.buildEntities(rawEntities, tc);
+							// Mentions in the entities are resolved through Telegram.
+							const entities = rawEntities?.length
+								? await trace.step("entities", () => TelegramUtils.buildEntities(rawEntities, tc))
+								: await TelegramUtils.buildEntities(rawEntities, tc);
 
 							const commonFlags = {
 								silent,
@@ -501,22 +514,27 @@ export class MessageRoute extends BaseRoute {
 								docMedia.length === 0 &&
 								voiceMedia.length === 0
 							) {
-							const r = await tc.invoke(
-								new Api.messages.SendMessage({
-									peer: resolvedPeer,
-									message,
-									...commonFlags,
-									...(entities && { entities }),
-									randomId: TelegramUtils.randomId(),
-								}),
+							const r = await trace.step("SendMessage", () =>
+								tc.invoke(
+									new Api.messages.SendMessage({
+										peer: resolvedPeer,
+										message,
+										...commonFlags,
+										...(entities && { entities }),
+										randomId: TelegramUtils.randomId(),
+									}),
+								),
 							);
 							sent.push(r);
-							await clientService.captureSentResult(r, {
-								peer: resolvedPeer,
-								message,
-								entities,
-								replyToMessageId: replyToMsgId || topMsgId || undefined,
-							});
+							await trace.step("capture", () =>
+								clientService.captureSentResult(r, {
+									peer: resolvedPeer,
+									message,
+									entities,
+									replyToMessageId: replyToMsgId || topMsgId || undefined,
+								}),
+								{ evenAfterDeadline: true },
+							);
 							return sent;
 							}
 
@@ -529,6 +547,7 @@ export class MessageRoute extends BaseRoute {
 							const sendGroup = async (
 								group: MediaEntry[],
 								caption: string,
+								part = "",
 							): Promise<void> => {
 								if (group.length === 0) return;
 
@@ -538,40 +557,50 @@ export class MessageRoute extends BaseRoute {
 										group[0].url,
 										group[0].type,
 										group[0].duration,
+										trace,
+										part,
 									);
-								const r = await tc.invoke(
-									new Api.messages.SendMedia({
-										peer: resolvedPeer,
-										media,
-										message: caption,
-										...commonFlags,
-										...(caption && entities ? { entities } : {}),
-										randomId: TelegramUtils.randomId(),
-									}),
+								const r = await trace.step(`SendMedia${part}`, () =>
+									tc.invoke(
+										new Api.messages.SendMedia({
+											peer: resolvedPeer,
+											media,
+											message: caption,
+											...commonFlags,
+											...(caption && entities ? { entities } : {}),
+											randomId: TelegramUtils.randomId(),
+										}),
+									),
 								);
 								sent.push(r);
-								await clientService.captureSentResult(r, {
-									peer: resolvedPeer,
-									message: caption,
-									entities: caption ? entities : undefined,
-								});
+								await trace.step("capture", () =>
+									clientService.captureSentResult(r, {
+										peer: resolvedPeer,
+										message: caption,
+										entities: caption ? entities : undefined,
+									}),
+									{ evenAfterDeadline: true },
+								);
 								return;
 								}
 
 								// Upload each file and pre-register it with Telegram
+								const albumPart = (index: number) => ` ${index + 1}/${group.length}`;
 								const uploadedInputMedia = await Promise.all(
-									group.map(({ url, type }) =>
-										TelegramUtils.uploadMedia(tc, url, type),
+									group.map(({ url, type }, index) =>
+										TelegramUtils.uploadMedia(tc, url, type, 0, trace, albumPart(index)),
 									),
 								);
 
 								const registeredMedia = await Promise.all(
-									uploadedInputMedia.map((media: Api.TypeInputMedia) =>
-										tc.invoke(
-											new Api.messages.UploadMedia({
-												peer: resolvedPeer,
-												media,
-											}),
+									uploadedInputMedia.map((media: Api.TypeInputMedia, index: number) =>
+										trace.step(`UploadMedia${albumPart(index)}`, () =>
+											tc.invoke(
+												new Api.messages.UploadMedia({
+													peer: resolvedPeer,
+													media,
+												}),
+											),
 										),
 									),
 								);
@@ -629,19 +658,24 @@ export class MessageRoute extends BaseRoute {
 									}),
 							);
 
-								const r = await tc.invoke(
-									new Api.messages.SendMultiMedia({
-										peer: resolvedPeer,
-										multiMedia,
-										...commonFlags,
-									}),
+								const r = await trace.step("SendMultiMedia", () =>
+									tc.invoke(
+										new Api.messages.SendMultiMedia({
+											peer: resolvedPeer,
+											multiMedia,
+											...commonFlags,
+										}),
+									),
 								);
 								sent.push(r);
-								await clientService.captureSentResult(r, {
-									peer: resolvedPeer,
-									message: caption,
-									entities: caption ? entities : undefined,
-								});
+								await trace.step("capture", () =>
+									clientService.captureSentResult(r, {
+										peer: resolvedPeer,
+										message: caption,
+										entities: caption ? entities : undefined,
+									}),
+									{ evenAfterDeadline: true },
+								);
 							};
 
 							// Send visual media (photos + videos) first, carrying the caption.
@@ -655,12 +689,16 @@ export class MessageRoute extends BaseRoute {
 							// Voice notes cannot be grouped into albums — send each as
 							// its own message, with the caption on the first one only.
 							for (let i = 0; i < voiceMedia.length; i++) {
-								await sendGroup([voiceMedia[i]], i === 0 ? message : "");
+								await sendGroup(
+									[voiceMedia[i]],
+									i === 0 ? message : "",
+									voiceMedia.length > 1 ? ` ${i + 1}/${voiceMedia.length}` : "",
+								);
 							}
 
 							return sent;
 						},
-					);
+					));
 
 					new SuccessResponse(results, "Message sent successfully").send(reply);
 				} catch (error: unknown) {
