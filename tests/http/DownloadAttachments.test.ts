@@ -510,6 +510,95 @@ describe("download attachment routes", () => {
 		});
 	});
 
+	describe("documents above DOWNLOAD_MAX_FILE_BYTES", () => {
+		// The fixture document is 2048 bytes.
+		const TOO_LARGE = {
+			success: false,
+			message: "Document is too large to download: FILE_TOO_LARGE (2048 bytes, limit 2047 bytes)",
+			data: [],
+		};
+
+		it("answers 413 FILE_TOO_LARGE on the sync route without downloading", async () => {
+			vi.stubEnv("DOWNLOAD_MAX_FILE_BYTES", "2047");
+			const { download } = fakeTelegram(async () => Buffer.from("pdf"));
+
+			const response = await downloadAttachments();
+
+			expect(response.statusCode).toBe(413);
+			expect(response.json()).toEqual(TOO_LARGE);
+			expect(download).not.toHaveBeenCalled();
+			expect(upload).not.toHaveBeenCalled();
+			expect(inspect(logs[1].mock.calls)).toMatch(/file=doc_77 .*outcome=failed code=413 .*FILE_TOO_LARGE/);
+		});
+
+		it("downloads a document exactly at the limit as before", async () => {
+			vi.stubEnv("DOWNLOAD_MAX_FILE_BYTES", "2048");
+			const { download } = fakeTelegram(async () => Buffer.from("pdf"));
+
+			const response = await downloadAttachments();
+
+			expect(response.statusCode).toBe(200);
+			expect(download).toHaveBeenCalledTimes(1);
+			expect(upload).toHaveBeenCalledTimes(1);
+		});
+
+		it("still serves an oversized document that is already on S3", async () => {
+			vi.stubEnv("DOWNLOAD_MAX_FILE_BYTES", "2047");
+			exists.mockResolvedValue(URL_ON_S3);
+			const { download } = fakeTelegram(async () => Buffer.from("pdf"));
+
+			const response = await downloadAttachments();
+
+			expect(response.statusCode).toBe(200);
+			expect(response.json().data).toEqual([
+				{
+					messageId: 77,
+					attachments: [{ file_unique_id: "doc_77", file_type: "document", url: URL_ON_S3 }],
+				},
+			]);
+			expect(download).not.toHaveBeenCalled();
+		});
+
+		it("fails the job with 413 inside the start grace, holding no session slot", async () => {
+			vi.stubEnv("DOWNLOAD_MAX_FILE_BYTES", "2047");
+			vi.stubEnv("DOWNLOAD_JOB_SESSION_CONCURRENCY", "1");
+			const { download } = fakeTelegram(async () => Buffer.from("pdf"));
+
+			const refused = (await start()).json();
+
+			expect(refused.data).toEqual({
+				status: "failed",
+				jobId: expect.any(String),
+				messageId: 77,
+				error: { code: 413, message: TOO_LARGE.message },
+			});
+			expect(download).not.toHaveBeenCalled();
+
+			// A leaked slot would leave this job queued (running) at limit 1.
+			vi.stubEnv("DOWNLOAD_MAX_FILE_BYTES", "4096");
+			const next = (await start({ messageId: 78 })).json();
+			expect(next.data.status).toBe("done");
+			expect(download).toHaveBeenCalledTimes(1);
+		});
+
+		it("skips the document on GetMessages with downloadMedia and still answers 200", async () => {
+			vi.stubEnv("DOWNLOAD_MAX_FILE_BYTES", "2047");
+			const { download } = fakeTelegram(async () => Buffer.from("pdf"));
+
+			const response = await app.inject({
+				method: "POST",
+				url: "/messages/GetMessages",
+				payload: { sessionId: SESSION, id: [77], downloadMedia: true },
+			});
+
+			expect(response.statusCode).toBe(200);
+			expect(response.json().data.messages[0].attachments).toBeUndefined();
+			expect(download).not.toHaveBeenCalled();
+			expect(upload).not.toHaveBeenCalled();
+			expect(inspect(logs[0].mock.calls)).toMatch(/file=doc_77 .*outcome=skipped code=413 .*FILE_TOO_LARGE/);
+		});
+	});
+
 	describe("background job limits on a fake clock", () => {
 		beforeEach(() => {
 			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });

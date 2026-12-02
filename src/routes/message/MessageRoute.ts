@@ -5,6 +5,7 @@ import { BaseRoute } from "../BaseRoute";
 import { SuccessResponse, ErrorResponse } from "../../http/ApiResponse";
 import {
 	DownloadControl,
+	FileTooLargeError,
 	FloodWaitDownloadError,
 	abortedError,
 	asFloodError,
@@ -54,9 +55,16 @@ interface DownloadContext {
 	redact: (text: string) => string;
 	/** Background jobs queue here for a per-session download slot; the sync routes do not queue. */
 	downloadSlot?: DownloadSlot;
+	/** GetMessages still answers its message list, so an oversized document is skipped there instead of failing. */
+	skipOversized?: boolean;
 }
 
-type FileResult = { attachments: S3Attachment[]; outcome: "done" | "exists" | "skipped" };
+type FileResult = {
+	attachments: S3Attachment[];
+	outcome: "done" | "exists" | "skipped";
+	/** Why a file was skipped, appended to its log line. */
+	reason?: string;
+};
 
 async function downloadAndUploadToS3(
 	client: TelegramClient,
@@ -135,6 +143,14 @@ async function downloadAndUploadToS3(
 		return withFileLog(context, msg.id, fileUniqueId, doc.size?.toJSNumber(), async (onBytes) => {
 			const existing = await existingOnS3(control, fileName, subPath, fileUniqueId, fileType);
 			if (existing) return existing;
+
+			const size = doc.size?.toJSNumber();
+			const { maxFileBytes } = downloadSettings();
+			if (size !== undefined && size > maxFileBytes) {
+				const tooLarge = new FileTooLargeError(size, maxFileBytes);
+				if (!context.skipOversized) throw tooLarge;
+				return { outcome: "skipped", attachments: [], reason: `code=${tooLarge.code} error=${tooLarge.message}` };
+			}
 
 			const location = new Api.InputDocumentFileLocation({
 				id: doc.id,
@@ -276,10 +292,10 @@ async function withFileLog(
 	const fields = () =>
 		`[DownloadAttachments] file session=${context.session} peer=${logSafe(context.logPeer)} message=${messageId} file=${fileUniqueId} ms=${Date.now() - startedAt} bytes=${received}${size ? ` size=${size}` : ""}`;
 	try {
-		const { attachments, outcome } = await work((value) => {
+		const { attachments, outcome, reason } = await work((value) => {
 			received = value;
 		});
-		console.log(`${fields()} outcome=${outcome}`);
+		console.log(`${fields()} outcome=${outcome}${reason ? ` ${logText(reason)}` : ""}`);
 		return attachments;
 	} catch (error) {
 		const mapped = asFloodError(error);
@@ -916,6 +932,7 @@ export class MessageRoute extends BaseRoute {
 										session: sessionTag(sessionId),
 										logPeer: channel ?? "private",
 										redact,
+										skipOversized: true,
 									});
 									if (entries.length > 0) {
 										attachmentsMap.set(msg.id, entries);
@@ -1116,8 +1133,8 @@ export class MessageRoute extends BaseRoute {
 		 * - Supply `channel` for supergroups and channels.
 		 *
 		 * Answers 504 once DOWNLOAD_ATTACHMENTS_BUDGET_MS runs out (kept under the
-		 * 60 s proxy limit) and 429 FLOOD_WAIT_N on a flood wait; downloads stop
-		 * then, and when the caller disconnects.
+		 * 60 s proxy limit), 429 FLOOD_WAIT_N on a flood wait and 413 FILE_TOO_LARGE
+		 * above DOWNLOAD_MAX_FILE_BYTES; downloads stop then, and when the caller disconnects.
 		 */
 		fastify.post(
 			"/messages/DownloadAttachments",
