@@ -23,6 +23,15 @@ export class FloodWaitDownloadError extends Error {
 	}
 }
 
+/** A document above DOWNLOAD_MAX_FILE_BYTES; rendered as HTTP 413 and never downloaded. */
+export class FileTooLargeError extends Error {
+	readonly code = 413;
+
+	constructor(size: number, limit: number) {
+		super(`Document is too large to download: FILE_TOO_LARGE (${size} bytes, limit ${limit} bytes)`);
+	}
+}
+
 /**
  * Seconds left on the flood wait teleproto's media scheduler holds for downloads
  * on `dcId` (any DC when omitted), 0 when none. The scheduler sleeps through
@@ -112,6 +121,9 @@ export function downloadSettings() {
 		// Unrelated to the client's maxConcurrentDownloads: 4, which teleproto never reads.
 		sessionConcurrency: envInt("DOWNLOAD_JOB_SESSION_CONCURRENCY", 4),
 		startGraceMs: envInt("DOWNLOAD_START_GRACE_MS", 2_000),
+		// downloadFile returns the whole file as one Buffer outside the V8 heap, which
+		// HeapPressureGuard does not see; a few large videos at once can get the process killed.
+		maxFileBytes: envInt("DOWNLOAD_MAX_FILE_BYTES", 104_857_600),
 	};
 }
 
