@@ -61,6 +61,28 @@ export function schedulerFloodWaitSeconds(
 	}
 }
 
+/**
+ * The flood wait that refuses a new download: the seconds when above the
+ * threshold, else 0, since teleproto sleeps through a shorter wait before the first part.
+ */
+export function floodWaitToReport(seconds: number): number {
+	return seconds > downloadSettings().floodWaitThresholdSeconds ? seconds : 0;
+}
+
+/**
+ * The flood wait to report instead of a timeout of a download started on `dcId`.
+ * Any wait on that DC counts: a long one hitting mid-download is slept through
+ * until the stall fires, often with only seconds left. Another DC (reached through
+ * FILE_MIGRATE, or a sibling's) counts only above the threshold, so a real stall
+ * beside a short wait elsewhere stays a timeout.
+ */
+export function floodWaitBehindTimeout(client: TelegramClient, dcId: number, now = Date.now()): number {
+	return Math.max(
+		schedulerFloodWaitSeconds(client, dcId, now),
+		floodWaitToReport(schedulerFloodWaitSeconds(client, undefined, now)),
+	);
+}
+
 /** Turns a Telegram flood error (from GetMessages, or a download whose retries ran out) into the 429 form. */
 export function asFloodError(error: unknown): unknown {
 	if (error instanceof FloodWaitDownloadError) return error;
@@ -111,12 +133,19 @@ export function envInt(name: string, fallback: number): number {
  * unparsable values fall back to the default; none of them can be disabled.
  */
 export function downloadSettings() {
+	const stallMs = envInt("DOWNLOAD_JOB_STALL_MS", 30_000);
 	return {
 		// Under the 60 s proxy limit, so the caller gets this route's 504 rather than the proxy's.
 		budgetMs: envInt("DOWNLOAD_ATTACHMENTS_BUDGET_MS", 50_000),
 		// Under echo-hub's 570 s job deadline, which itself stays under chat-x-base's 600 s message lock.
 		jobMaxMs: envInt("DOWNLOAD_JOB_MAX_MS", 540_000),
-		stallMs: envInt("DOWNLOAD_JOB_STALL_MS", 30_000),
+		stallMs,
+		// The stall clock runs while teleproto sleeps through an accepted wait, so the threshold is
+		// capped at half the stall limit: the first part then still has time to arrive.
+		floodWaitThresholdSeconds: Math.min(
+			envInt("DOWNLOAD_FLOOD_WAIT_THRESHOLD_SECONDS", 10),
+			Math.floor(stallMs / 2_000),
+		),
 		// Four 512 KB parts fill teleproto's starting download window, one per sequential download.
 		// Unrelated to the client's maxConcurrentDownloads: 4, which teleproto never reads.
 		sessionConcurrency: envInt("DOWNLOAD_JOB_SESSION_CONCURRENCY", 4),
@@ -137,7 +166,7 @@ interface DownloadControlOptions {
 /**
  * Abort source shared by every download of one request or job: a deadline, an
  * optional stall timer running from creation and reset by progress(), and manual
- * aborts. On a timeout it reports an active scheduler flood wait instead.
+ * aborts. On a timeout it reports the flood wait an in-flight download's probe returns instead.
  */
 export class DownloadControl {
 	private readonly controller = new AbortController();
