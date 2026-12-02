@@ -609,14 +609,16 @@ describe("download attachment routes", () => {
 		});
 
 		/** Moves the fake clock in small steps until the injected request is answered. */
-		async function answered(pending: ReturnType<typeof status>) {
-			let settled = false;
+		async function settled(pending: ReturnType<typeof status>, maxMs = 4_000) {
+			let done = false;
 			void pending.finally(() => {
-				settled = true;
+				done = true;
 			});
-			for (let i = 0; i < 40 && !settled; i++) await vi.advanceTimersByTimeAsync(100);
-			return (await pending).json().data;
+			for (let ms = 0; ms < maxMs && !done; ms += 100) await vi.advanceTimersByTimeAsync(100);
+			return pending;
 		}
+
+		const answered = async (pending: ReturnType<typeof status>) => (await settled(pending)).json().data;
 
 		const startOnClock = (body: Record<string, unknown> = {}) => answered(start(body));
 		const statusOnClock = (jobId: string) => answered(status(jobId));
@@ -634,6 +636,112 @@ describe("download attachment routes", () => {
 				});
 			return { fn, calls };
 		}
+
+		describe("flood waits", () => {
+			/** Sleeps through the recorded wait before the first part, as teleproto's scheduler does. */
+			function sleepsThroughFloodWait(balances: Map<string, unknown>): DownloadFn {
+				return (_location, { signal }) =>
+					new Promise<Buffer>((resolve) => {
+						const until = (balances.get("2:download") as { floodWaitUntil: number }).floodWaitUntil;
+						const timer = setTimeout(() => resolve(Buffer.from("pdf")), until - Date.now());
+						signal.addEventListener("abort", () => {
+							clearTimeout(timer);
+							resolve(Buffer.from("partial"));
+						}, { once: true });
+					});
+			}
+
+			function floodedTelegram(waitMs: number) {
+				const balances = new Map<string, unknown>([["2:download", { floodWaitUntil: Date.now() + waitMs }]]);
+				return fakeTelegram(sleepsThroughFloodWait(balances), balances);
+			}
+
+			it("completes a new sync download through a 5 s wait", async () => {
+				const { download } = floodedTelegram(5_000);
+
+				const response = await settled(downloadAttachments(), 8_000);
+
+				expect(response.statusCode).toBe(200);
+				expect(response.json().data).toEqual([
+					{ messageId: 77, attachments: [{ file_unique_id: "doc_77", file_type: "document", url: URL_ON_S3 }] },
+				]);
+				expect(download).toHaveBeenCalledTimes(1);
+			});
+
+			it("completes a new background job through a 5 s wait", async () => {
+				floodedTelegram(5_000);
+
+				const job = await startOnClock();
+				expect(job.status).toBe("running");
+				await vi.advanceTimersByTimeAsync(4_000);
+
+				expect((await statusOnClock(job.jobId)).status).toBe("done");
+			});
+
+			it("still refuses a sync download under a 60 s wait with 429 FLOOD_WAIT_60", async () => {
+				const { download } = floodedTelegram(60_000);
+
+				const response = await settled(downloadAttachments());
+
+				expect(response.statusCode).toBe(429);
+				expect(response.json().message).toContain("FLOOD_WAIT_60");
+				expect(download).not.toHaveBeenCalled();
+			});
+
+			it("still fails a background job under a 60 s wait with 429 and retryAfter", async () => {
+				const { download } = floodedTelegram(60_000);
+
+				expect(await startOnClock()).toMatchObject({
+					status: "failed",
+					error: { code: 429, retryAfter: 60, message: expect.stringContaining("FLOOD_WAIT_60") },
+				});
+				expect(download).not.toHaveBeenCalled();
+			});
+
+			it("goes through a wait of exactly DOWNLOAD_FLOOD_WAIT_THRESHOLD_SECONDS and refuses one just above", async () => {
+				const atThreshold = floodedTelegram(10_000);
+				const accepted = await startOnClock({ messageId: 77 });
+				await vi.advanceTimersByTimeAsync(10_000);
+				expect((await statusOnClock(accepted.jobId)).status).toBe("done");
+				expect(atThreshold.download).toHaveBeenCalledTimes(1);
+
+				const aboveThreshold = floodedTelegram(10_500);
+				expect(await startOnClock({ messageId: 78 })).toMatchObject({
+					status: "failed",
+					error: { code: 429, retryAfter: 11 },
+				});
+				expect(aboveThreshold.download).not.toHaveBeenCalled();
+			});
+
+			it("fails a job with 429 when a long wait on its own DC stalls it, even with seconds left", async () => {
+				const downloads = controllableDownloads();
+				const { balances } = fakeTelegram(downloads.fn);
+
+				const job = await startOnClock();
+				balances.set("2:download", { floodWaitUntil: Date.now() + 35_000 });
+				await vi.advanceTimersByTimeAsync(30_000);
+				const after = await statusOnClock(job.jobId);
+
+				expect(after).toMatchObject({ status: "failed", error: { code: 429 } });
+				expect(after.error.retryAfter).toBeGreaterThanOrEqual(1);
+				expect(after.error.retryAfter).toBeLessThanOrEqual(10);
+			});
+
+			it("reports a stall as 504, not as a short flood wait on another DC", async () => {
+				const downloads = controllableDownloads();
+				const { balances } = fakeTelegram(downloads.fn);
+
+				const job = await startOnClock();
+				await vi.advanceTimersByTimeAsync(25_000);
+				balances.set("4:download", { floodWaitUntil: Date.now() + 8_000 });
+				await vi.advanceTimersByTimeAsync(5_000);
+
+				expect(await statusOnClock(job.jobId)).toMatchObject({
+					status: "failed",
+					error: { code: 504, message: "Download made no progress for 30000 ms" },
+				});
+			});
+		});
 
 		it.each([
 			["GetMessages", "invoke"],

@@ -10,6 +10,8 @@ import {
 	abortedError,
 	asFloodError,
 	downloadSettings,
+	floodWaitBehindTimeout,
+	floodWaitToReport,
 	logSafe,
 	logText,
 	schedulerFloodWaitSeconds,
@@ -196,8 +198,9 @@ async function existingOnS3(
 	return url ? stored("exists", fileUniqueId, fileType, url) : null;
 }
 
+/** Refuses a download only for a flood wait above the threshold; teleproto sleeps through a shorter one. */
 function throwIfFlooded(client: TelegramClient, dcId: number): void {
-	const waitSeconds = schedulerFloodWaitSeconds(client, dcId);
+	const waitSeconds = floodWaitToReport(schedulerFloodWaitSeconds(client, dcId));
 	if (waitSeconds > 0) throw new FloodWaitDownloadError(waitSeconds);
 }
 
@@ -235,8 +238,7 @@ async function downloadGuarded(
 	throwIfFlooded(client, dcId);
 	control.throwIfAborted();
 
-	// Any DC: after a FILE_MIGRATE the scheduler records the wait under the new DC.
-	const untrack = control.track(() => schedulerFloodWaitSeconds(client));
+	const untrack = control.track(() => floodWaitBehindTimeout(client, dcId));
 	try {
 		const result = await client.downloadFile(location, {
 			dcId,
@@ -1133,8 +1135,10 @@ export class MessageRoute extends BaseRoute {
 		 * - Supply `channel` for supergroups and channels.
 		 *
 		 * Answers 504 once DOWNLOAD_ATTACHMENTS_BUDGET_MS runs out (kept under the
-		 * 60 s proxy limit), 429 FLOOD_WAIT_N on a flood wait and 413 FILE_TOO_LARGE
-		 * above DOWNLOAD_MAX_FILE_BYTES; downloads stop then, and when the caller disconnects.
+		 * 60 s proxy limit), 429 FLOOD_WAIT_N on a flood wait above
+		 * DOWNLOAD_FLOOD_WAIT_THRESHOLD_SECONDS and 413 FILE_TOO_LARGE above
+		 * DOWNLOAD_MAX_FILE_BYTES; downloads stop then, and when the caller disconnects.
+		 * A shorter flood wait is slept through within the budget.
 		 */
 		fastify.post(
 			"/messages/DownloadAttachments",
