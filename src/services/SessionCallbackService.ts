@@ -9,12 +9,14 @@ const CALLBACK_TIMEOUT_MS = parseInt(
 
 export type SessionLifecycleEvent =
 	| "telegram_session_removed"
-	| "telegram_session_disconnected";
+	| "telegram_session_disconnected"
+	| "telegram_session_reconnected";
 
 export type SessionLifecycleStatus =
 	| "removed"
 	| "disconnected"
-	| "reconnecting";
+	| "reconnecting"
+	| "reconnected";
 
 interface SessionLifecyclePayload {
 	event: SessionLifecycleEvent;

@@ -53,6 +53,8 @@ export class TelegramClientService implements TelegramClientInterface {
 		  ) => void)
 		| undefined;
 
+	static isReconnecting: (sessionId: string) => boolean = () => false;
+
 	// ── Instance State ─────────────────────────────────────────────────
 
 	private readonly client: TelegramClient;
@@ -72,9 +74,10 @@ export class TelegramClientService implements TelegramClientInterface {
 			this.apiHash,
 			{
 				// Keep the transport-level connect loop short: the watchdog owns
-				// the retry cadence (it revives unpooled sessions every tick and
-				// caps credential retries), so a failed connect should surface
-				// quickly instead of blocking a tick for 10 × 2s.
+				// the retry cadence (it reconnects sessions that are not connected
+				// every two minutes and caps credential retries), so a failed
+				// connect should surface quickly instead of blocking a tick for
+				// 10 × 2s.
 				connectionRetries: 2,
 				retryDelay: 5000,
 				maxConcurrentDownloads: 4,
@@ -90,14 +93,7 @@ export class TelegramClientService implements TelegramClientInterface {
 		this.client.setLogLevel(LogLevel.ERROR);
 	}
 
-	/**
-	 * Returns a connected client for the given session.
-	 * If the session is already pooled the existing instance is returned;
-	 * otherwise a fresh connection is created (caller owns its lifecycle).
-	 */
-	static async initialize(
-		sessionId: string = "",
-	): Promise<TelegramClientService> {
+	static create(sessionId: string): TelegramClientService {
 		const apiId = parseInt(process.env.TELEGRAM_API_ID ?? "", 10);
 		const apiHash = process.env.TELEGRAM_API_HASH ?? "";
 
@@ -107,11 +103,22 @@ export class TelegramClientService implements TelegramClientInterface {
 			);
 		}
 
+		return new TelegramClientService(apiId, apiHash, sessionId);
+	}
+
+	/**
+	 * Returns a connected client for the given session.
+	 * If the session is already pooled the existing instance is returned;
+	 * otherwise a fresh connection is created (caller owns its lifecycle).
+	 */
+	static async initialize(
+		sessionId: string = "",
+	): Promise<TelegramClientService> {
 		if (sessionId !== "" && TelegramClientService.pool.has(sessionId)) {
 			return TelegramClientService.pool.get(sessionId) as TelegramClientService;
 		}
 
-		const client = new TelegramClientService(apiId, apiHash, sessionId);
+		const client = TelegramClientService.create(sessionId);
 		try {
 			await client.connect();
 		} catch (error) {
@@ -422,6 +429,14 @@ export class TelegramClientService implements TelegramClientInterface {
 
 	getClient(): TelegramClient {
 		return this.client;
+	}
+
+	isConnectionDead(): boolean {
+		return this.client._sender?.lifecycle === "dead";
+	}
+
+	isConnected(): boolean {
+		return this.client.connected === true;
 	}
 
 	/**

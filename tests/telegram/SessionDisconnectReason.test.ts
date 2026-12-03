@@ -20,6 +20,10 @@ describe("SessionDisconnectReason fixed codes", () => {
 		expect(SessionDisconnectReason.RECONNECT_FAILED).toBe("reconnect_failed");
 	});
 
+	it("has a code for a session that is connected again", () => {
+		expect(SessionDisconnectReason.RECONNECTED).toBe("reconnected");
+	});
+
 	it("has codes for a lost connection and a connection that timed out", () => {
 		expect(SessionDisconnectReason.CONNECTION_LOST).toBe("connection_lost");
 		expect(SessionDisconnectReason.CONNECT_TIMEOUT).toBe("connect_timeout");
