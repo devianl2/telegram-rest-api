@@ -4,11 +4,33 @@ import { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { BaseRoute } from "../BaseRoute";
 import { SuccessResponse, ErrorResponse } from "../../http/ApiResponse";
 import {
+	DownloadControl,
+	FileTooLargeError,
+	FloodWaitDownloadError,
+	abortedError,
+	asFloodError,
+	downloadSettings,
+	floodWaitBehindTimeout,
+	floodWaitToReport,
+	logSafe,
+	logText,
+	schedulerFloodWaitSeconds,
+	sessionRedactor,
+	sessionTag,
+} from "../../telegram/DownloadControl";
+import {
+	DownloadJobRegistry,
+	DownloadJobView,
+	DownloadSlot,
+} from "../../services/DownloadJobRegistry";
+import {
 	TelegramUtils,
 	MediaType,
 	RawMessageEntity,
 } from "../../telegram/TelegramUtils";
 import { S3UploadService } from "../../services/S3UploadService";
+import { TelegramClientService } from "../../telegram/TelegramClientService";
+import { SendTrace, sendDeadlineMs } from "../../telegram/SendTrace";
 
 /** DocumentAttributeAudio.duration is an int32; teleproto throws on anything larger. */
 const MAX_VOICE_DURATION = 2147483647;
@@ -25,15 +47,38 @@ interface S3Attachment {
 	url: string;
 }
 
+interface DownloadContext {
+	control: DownloadControl;
+	/** sessionTag() of the session; the session string itself is never logged. */
+	session: string;
+	/** Peer as written to logs. GetMessages stores files under the session string, which must not be logged. */
+	logPeer: string;
+	/** sessionRedactor() of the session, applied to every error text that is logged. */
+	redact: (text: string) => string;
+	/** Background jobs queue here for a per-session download slot; the sync routes do not queue. */
+	downloadSlot?: DownloadSlot;
+	/** GetMessages still answers its message list, so an oversized document is skipped there instead of failing. */
+	skipOversized?: boolean;
+}
+
+type FileResult = {
+	attachments: S3Attachment[];
+	outcome: "done" | "exists" | "skipped";
+	/** Why a file was skipped, appended to its log line. */
+	reason?: string;
+};
+
 async function downloadAndUploadToS3(
 	client: TelegramClient,
 	msg: Api.Message,
 	peerId: string,
+	context: DownloadContext,
 ): Promise<S3Attachment[]> {
 	const { media } = msg;
 	if (!media) return [];
 
 	const subPath = `${peerId}`;
+	const { control } = context;
 
 	if (
 		media instanceof Api.MessageMediaPhoto &&
@@ -43,41 +88,47 @@ async function downloadAndUploadToS3(
 		const fileUniqueId = `photo_${photo.id.toString()}`;
 		const fileName = `${msg.id}_${fileUniqueId}.jpg`;
 
-		const existingUrl = await S3UploadService.exists(
-			S3UploadService.buildKey(fileName, subPath),
-		);
-		if (existingUrl) {
-			return [{ file_unique_id: fileUniqueId, file_type: "photo", url: existingUrl }];
-		}
+		return withFileLog(context, msg.id, fileUniqueId, undefined, async (onBytes) => {
+			const existing = await existingOnS3(control, fileName, subPath, fileUniqueId, "photo");
+			if (existing) return existing;
 
-		const size = TelegramUtils.pickPhotoSize(photo);
-		if (!size) return [];
+			const size = TelegramUtils.pickPhotoSize(photo);
+			if (!size) return { outcome: "skipped", attachments: [] };
 
-		let buffer: Buffer;
-		if (size.kind === "inline") {
-			buffer = size.jpeg;
-		} else {
+			const store = async (buffer: Buffer): Promise<FileResult> => {
+				if (buffer.length === 0) return { outcome: "skipped", attachments: [] };
+				const url = await uploadGuarded(control, buffer, fileName, "image/jpeg", subPath);
+				return stored("done", fileUniqueId, "photo", url);
+			};
+
+			if (size.kind === "inline") return withSessionSlot(context, () => store(size.jpeg));
+
 			const location = new Api.InputPhotoFileLocation({
 				id: photo.id,
 				accessHash: photo.accessHash,
 				fileReference: photo.fileReference,
 				thumbSize: size.type,
 			});
-			try {
-				buffer = toBuffer(await client.downloadFile(location, { dcId: photo.dcId }));
-			} catch (err) {
-				// Prefixed, not wrapped: ErrorResponse reads `code` / `errorMessage`
-				// off the original Telegram error.
-				if (err instanceof Error) {
-					err.message = `photo ${photo.id} thumbSize ${size.type}: ${err.message}`;
+			throwIfFlooded(client, photo.dcId);
+			return withSessionSlot(context, async () => {
+				let buffer: Buffer;
+				try {
+					buffer = await downloadGuarded(client, location, photo.dcId, control, onBytes);
+				} catch (err) {
+					// Prefixed, not wrapped: ErrorResponse reads `code` / `errorMessage`
+					// off the original Telegram error.
+					if (
+						err instanceof Error &&
+						!control.signal.aborted &&
+						!(err instanceof FloodWaitDownloadError)
+					) {
+						err.message = `photo ${photo.id} thumbSize ${size.type}: ${err.message}`;
+					}
+					throw err;
 				}
-				throw err;
-			}
-		}
-		if (buffer.length === 0) return [];
-
-		const url = await S3UploadService.upload(buffer, fileName, "image/jpeg", subPath);
-		return [{ file_unique_id: fileUniqueId, file_type: "photo", url }];
+				return store(buffer);
+			});
+		});
 	}
 
 	if (
@@ -91,30 +142,203 @@ async function downloadAndUploadToS3(
 		const ext = TelegramUtils.inferDocExtension(doc);
 		const fileName = `${msg.id}_${fileUniqueId}.${ext}`;
 
-		const existingUrl = await S3UploadService.exists(
-			S3UploadService.buildKey(fileName, subPath),
-		);
-		if (existingUrl) {
-			return [{ file_unique_id: fileUniqueId, file_type: fileType, url: existingUrl }];
-		}
+		return withFileLog(context, msg.id, fileUniqueId, doc.size?.toJSNumber(), async (onBytes) => {
+			const existing = await existingOnS3(control, fileName, subPath, fileUniqueId, fileType);
+			if (existing) return existing;
 
-		const location = new Api.InputDocumentFileLocation({
-			id: doc.id,
-			accessHash: doc.accessHash,
-			fileReference: doc.fileReference,
-			thumbSize: "",
-		});
-		const result = await client.downloadFile(location, {
-			dcId: doc.dcId,
-		});
-		const buffer = toBuffer(result);
-		if (buffer.length === 0) return [];
+			const size = doc.size?.toJSNumber();
+			const { maxFileBytes } = downloadSettings();
+			if (size !== undefined && size > maxFileBytes) {
+				const tooLarge = new FileTooLargeError(size, maxFileBytes);
+				if (!context.skipOversized) throw tooLarge;
+				return { outcome: "skipped", attachments: [], reason: `code=${tooLarge.code} error=${tooLarge.message}` };
+			}
 
-		const url = await S3UploadService.upload(buffer, fileName, doc.mimeType ?? undefined, subPath);
-		return [{ file_unique_id: fileUniqueId, file_type: fileType, url }];
+			const location = new Api.InputDocumentFileLocation({
+				id: doc.id,
+				accessHash: doc.accessHash,
+				fileReference: doc.fileReference,
+				thumbSize: "",
+			});
+			throwIfFlooded(client, doc.dcId);
+			return withSessionSlot(context, async () => {
+				const buffer = await downloadGuarded(client, location, doc.dcId, control, onBytes);
+				if (buffer.length === 0) return { outcome: "skipped", attachments: [] };
+
+				const url = await uploadGuarded(control, buffer, fileName, doc.mimeType ?? undefined, subPath);
+				return stored("done", fileUniqueId, fileType, url);
+			});
+		});
 	}
 
 	return [];
+}
+
+function stored(
+	outcome: "done" | "exists",
+	fileUniqueId: string,
+	fileType: string,
+	url: string,
+): FileResult {
+	return { outcome, attachments: [{ file_unique_id: fileUniqueId, file_type: fileType, url }] };
+}
+
+/** The file's result when it is already on S3, else null; the finished check counts as progress. */
+async function existingOnS3(
+	control: DownloadControl,
+	fileName: string,
+	subPath: string,
+	fileUniqueId: string,
+	fileType: string,
+): Promise<FileResult | null> {
+	const url = await S3UploadService.exists(S3UploadService.buildKey(fileName, subPath), control.signal);
+	// exists() reads an aborted HEAD as "not there".
+	control.throwIfAborted();
+	control.progress();
+	return url ? stored("exists", fileUniqueId, fileType, url) : null;
+}
+
+/** Refuses a download only for a flood wait above the threshold; teleproto sleeps through a shorter one. */
+function throwIfFlooded(client: TelegramClient, dcId: number): void {
+	const waitSeconds = floodWaitToReport(schedulerFloodWaitSeconds(client, dcId));
+	if (waitSeconds > 0) throw new FloodWaitDownloadError(waitSeconds);
+}
+
+/**
+ * Runs one file's download and upload under the job's per-session slot, if any.
+ * The slot covers the upload too: the whole file stays in memory until S3 has it.
+ */
+async function withSessionSlot<T>(
+	{ control, downloadSlot }: DownloadContext,
+	work: () => Promise<T>,
+): Promise<T> {
+	control.throwIfAborted();
+	if (!downloadSlot) return work();
+	const release = await control.withoutStall(downloadSlot);
+	try {
+		return await work();
+	} finally {
+		release();
+	}
+}
+
+/**
+ * Downloads under the shared control. The timeout is the control's signal, not
+ * teleproto's `requestTimeout`: teleproto resolves an aborted download with the
+ * bytes it had so far instead of throwing, so only our own abort is detectable.
+ */
+async function downloadGuarded(
+	client: TelegramClient,
+	location: Api.TypeInputFileLocation,
+	dcId: number,
+	control: DownloadControl,
+	onBytes: (received: number) => void,
+): Promise<Buffer> {
+	// Checked again here: a flood wait can begin while the job waits for its slot.
+	throwIfFlooded(client, dcId);
+	control.throwIfAborted();
+
+	const untrack = control.track(() => floodWaitBehindTimeout(client, dcId));
+	try {
+		const result = await client.downloadFile(location, {
+			dcId,
+			signal: control.signal,
+			progressCallback: (downloaded) => {
+				onBytes(downloaded.toJSNumber());
+				control.progress();
+			},
+		});
+		control.throwIfAborted();
+		control.progress();
+		return toBuffer(result);
+	} catch (error) {
+		control.throwIfAborted();
+		throw error;
+	} finally {
+		untrack();
+	}
+}
+
+/**
+ * Uploads with the stall clock stopped, since a single PutObject reports no
+ * progress; the deadline still bounds it, and an abort cancels the request.
+ */
+async function uploadGuarded(
+	control: DownloadControl,
+	buffer: Buffer,
+	fileName: string,
+	contentType: string | undefined,
+	subPath: string,
+): Promise<string> {
+	control.throwIfAborted();
+	try {
+		return await control.withoutStall(() =>
+			S3UploadService.upload(buffer, fileName, contentType, subPath, control.signal),
+		);
+	} catch (error) {
+		control.throwIfAborted();
+		throw error;
+	}
+}
+
+/** One log line per file, whether it finished, failed or was aborted. */
+async function withFileLog(
+	context: DownloadContext,
+	messageId: number,
+	fileUniqueId: string,
+	size: number | undefined,
+	work: (onBytes: (received: number) => void) => Promise<FileResult>,
+): Promise<S3Attachment[]> {
+	const startedAt = Date.now();
+	let received = 0;
+	const fields = () =>
+		`[DownloadAttachments] file session=${context.session} peer=${logSafe(context.logPeer)} message=${messageId} file=${fileUniqueId} ms=${Date.now() - startedAt} bytes=${received}${size ? ` size=${size}` : ""}`;
+	try {
+		const { attachments, outcome, reason } = await work((value) => {
+			received = value;
+		});
+		console.log(`${fields()} outcome=${outcome}${reason ? ` ${logText(reason)}` : ""}`);
+		return attachments;
+	} catch (error) {
+		const mapped = asFloodError(error);
+		const { code, errorMessage } = mapped as { code?: unknown; errorMessage?: unknown };
+		const message = mapped instanceof Error ? mapped.message : String(mapped);
+		const telegram = typeof errorMessage === "string" ? ` telegram=${errorMessage}` : "";
+		console.warn(
+			`${fields()} outcome=${context.control.isOwnAbort(error) ? "aborted" : "failed"} ${logText(context.redact(`code=${String(code ?? "none")}${telegram} error=${message}`))}`,
+		);
+		throw error;
+	}
+}
+
+/** GetMessages for the given ids; resolves the peer and channel first, retrying once after a dialog refresh. */
+async function fetchMessages(
+	tc: TelegramClient,
+	peer: string,
+	channel: string | undefined,
+	messageIds: number[],
+): Promise<Api.TypeMessage[]> {
+	const resolve = async (entity: string) => {
+		try {
+			return await tc.getInputEntity(entity);
+		} catch {
+			await tc.getDialogs({ limit: 200 });
+			return tc.getInputEntity(entity);
+		}
+	};
+
+	// GetMessages does not take the peer, but an unknown peer has always failed here.
+	await resolve(peer);
+
+	const inputIds = messageIds.map((msgId) => new Api.InputMessageID({ id: msgId }));
+
+	const rawResult: Api.messages.TypeMessages = channel
+		? await tc.invoke(
+				new Api.channels.GetMessages({ channel: await resolve(channel), id: inputIds }),
+			)
+		: await tc.invoke(new Api.messages.GetMessages({ id: inputIds }));
+
+	return "messages" in rawResult ? (rawResult.messages as Api.TypeMessage[]) : [];
 }
 
 function toBuffer(result: string | Buffer | undefined): Buffer {
@@ -123,7 +347,43 @@ function toBuffer(result: string | Buffer | undefined): Buffer {
 	return Buffer.alloc(0);
 }
 
+/** Skips the reply to a caller that already left; sending would only run serializers and hooks for a dead socket. */
+function sendIfConnected(reply: FastifyReply, response: SuccessResponse | ErrorResponse): void {
+	if (reply.sent || reply.raw.destroyed) return;
+	response.send(reply);
+}
+
+/**
+ * Aborts `control` when the caller goes away, also when it left before the
+ * handler ran (`close` has fired then). Returns the listener cleanup.
+ */
+function abortWhenCallerLeaves(reply: FastifyReply, control: DownloadControl): () => void {
+	// The response stream closes before anything is written only when the caller went away.
+	const onClose = () => {
+		if (!reply.raw.writableEnded) {
+			control.abort(abortedError("Caller disconnected before the download finished"));
+		}
+	};
+	reply.raw.once("close", onClose);
+	if (reply.raw.destroyed) onClose();
+	return () => reply.raw.off("close", onClose);
+}
+
+/** A download route's error reply: flood waits as 429, session string removed. */
+function downloadErrorResponse(error: unknown, redact: (text: string) => string): ErrorResponse {
+	const response = ErrorResponse.fromError(asFloodError(error));
+	return new ErrorResponse(redact(response.message), response.statusCode);
+}
+
+function downloadStatusMessage(view: DownloadJobView<S3Attachment[]>): string {
+	if (view.status === "done") return "Attachments downloaded and uploaded successfully";
+	if (view.status === "failed") return "Attachment download failed";
+	return "Attachment download is running";
+}
+
 export class MessageRoute extends BaseRoute {
+	private readonly downloadJobs = new DownloadJobRegistry<S3Attachment[]>();
+
 	async register(fastify: FastifyInstance): Promise<void> {
 		/**
 		 * Sends a message to a peer with optional media attachments.
@@ -222,8 +482,15 @@ export class MessageRoute extends BaseRoute {
 					duration: Math.round(voiceDurations[index] ?? 0),
 				}));
 
+				const trace = new SendTrace(
+					// Whitespace replaced so a crafted peer cannot start a fake log line.
+					`user=${TelegramClientService.telegramUserIdOf(sessionId) ?? "unpooled"} peer=${String(peer).replace(/\s/g, "_")}${topMsgId ? ` topic=${topMsgId}` : ""}`,
+					sendDeadlineMs(),
+					visualMedia.length + docMedia.length + voiceMedia.length > 0,
+				);
+
 				try {
-					const results = await this.withTelegramSession(
+					const results = await trace.run(() => this.withTelegramSession(
 						sessionId,
 						async (clientService) => {
 							const tc = clientService.getClient();
@@ -233,15 +500,19 @@ export class MessageRoute extends BaseRoute {
 							// On a fresh process start the cache is empty; calling getDialogs
 							// populates it. We attempt resolution first (fast path), and only
 							// fetch dialogs if it fails (slow path, once per missing peer).
-							let resolvedPeer: Awaited<ReturnType<typeof tc.getInputEntity>>;
-							try {
-								resolvedPeer = await tc.getInputEntity(peer);
-							} catch {
-								await tc.getDialogs({ limit: 200 });
-								resolvedPeer = await tc.getInputEntity(peer);
-							}
+							const resolvedPeer = await trace.step("resolve", async () => {
+								try {
+									return await tc.getInputEntity(peer);
+								} catch {
+									await tc.getDialogs({ limit: 200 });
+									return tc.getInputEntity(peer);
+								}
+							});
 
-							const entities = await TelegramUtils.buildEntities(rawEntities, tc);
+							// Mentions in the entities are resolved through Telegram.
+							const entities = rawEntities?.length
+								? await trace.step("entities", () => TelegramUtils.buildEntities(rawEntities, tc))
+								: await TelegramUtils.buildEntities(rawEntities, tc);
 
 							const commonFlags = {
 								silent,
@@ -261,22 +532,27 @@ export class MessageRoute extends BaseRoute {
 								docMedia.length === 0 &&
 								voiceMedia.length === 0
 							) {
-							const r = await tc.invoke(
-								new Api.messages.SendMessage({
-									peer: resolvedPeer,
-									message,
-									...commonFlags,
-									...(entities && { entities }),
-									randomId: TelegramUtils.randomId(),
-								}),
+							const r = await trace.step("SendMessage", () =>
+								tc.invoke(
+									new Api.messages.SendMessage({
+										peer: resolvedPeer,
+										message,
+										...commonFlags,
+										...(entities && { entities }),
+										randomId: TelegramUtils.randomId(),
+									}),
+								),
 							);
 							sent.push(r);
-							await clientService.captureSentResult(r, {
-								peer: resolvedPeer,
-								message,
-								entities,
-								replyToMessageId: replyToMsgId || topMsgId || undefined,
-							});
+							await trace.step("capture", () =>
+								clientService.captureSentResult(r, {
+									peer: resolvedPeer,
+									message,
+									entities,
+									replyToMessageId: replyToMsgId || topMsgId || undefined,
+								}),
+								{ evenAfterDeadline: true },
+							);
 							return sent;
 							}
 
@@ -289,6 +565,7 @@ export class MessageRoute extends BaseRoute {
 							const sendGroup = async (
 								group: MediaEntry[],
 								caption: string,
+								part = "",
 							): Promise<void> => {
 								if (group.length === 0) return;
 
@@ -298,40 +575,50 @@ export class MessageRoute extends BaseRoute {
 										group[0].url,
 										group[0].type,
 										group[0].duration,
+										trace,
+										part,
 									);
-								const r = await tc.invoke(
-									new Api.messages.SendMedia({
-										peer: resolvedPeer,
-										media,
-										message: caption,
-										...commonFlags,
-										...(caption && entities ? { entities } : {}),
-										randomId: TelegramUtils.randomId(),
-									}),
+								const r = await trace.step(`SendMedia${part}`, () =>
+									tc.invoke(
+										new Api.messages.SendMedia({
+											peer: resolvedPeer,
+											media,
+											message: caption,
+											...commonFlags,
+											...(caption && entities ? { entities } : {}),
+											randomId: TelegramUtils.randomId(),
+										}),
+									),
 								);
 								sent.push(r);
-								await clientService.captureSentResult(r, {
-									peer: resolvedPeer,
-									message: caption,
-									entities: caption ? entities : undefined,
-								});
+								await trace.step("capture", () =>
+									clientService.captureSentResult(r, {
+										peer: resolvedPeer,
+										message: caption,
+										entities: caption ? entities : undefined,
+									}),
+									{ evenAfterDeadline: true },
+								);
 								return;
 								}
 
 								// Upload each file and pre-register it with Telegram
+								const albumPart = (index: number) => ` ${index + 1}/${group.length}`;
 								const uploadedInputMedia = await Promise.all(
-									group.map(({ url, type }) =>
-										TelegramUtils.uploadMedia(tc, url, type),
+									group.map(({ url, type }, index) =>
+										TelegramUtils.uploadMedia(tc, url, type, 0, trace, albumPart(index)),
 									),
 								);
 
 								const registeredMedia = await Promise.all(
-									uploadedInputMedia.map((media: Api.TypeInputMedia) =>
-										tc.invoke(
-											new Api.messages.UploadMedia({
-												peer: resolvedPeer,
-												media,
-											}),
+									uploadedInputMedia.map((media: Api.TypeInputMedia, index: number) =>
+										trace.step(`UploadMedia${albumPart(index)}`, () =>
+											tc.invoke(
+												new Api.messages.UploadMedia({
+													peer: resolvedPeer,
+													media,
+												}),
+											),
 										),
 									),
 								);
@@ -389,19 +676,24 @@ export class MessageRoute extends BaseRoute {
 									}),
 							);
 
-								const r = await tc.invoke(
-									new Api.messages.SendMultiMedia({
-										peer: resolvedPeer,
-										multiMedia,
-										...commonFlags,
-									}),
+								const r = await trace.step("SendMultiMedia", () =>
+									tc.invoke(
+										new Api.messages.SendMultiMedia({
+											peer: resolvedPeer,
+											multiMedia,
+											...commonFlags,
+										}),
+									),
 								);
 								sent.push(r);
-								await clientService.captureSentResult(r, {
-									peer: resolvedPeer,
-									message: caption,
-									entities: caption ? entities : undefined,
-								});
+								await trace.step("capture", () =>
+									clientService.captureSentResult(r, {
+										peer: resolvedPeer,
+										message: caption,
+										entities: caption ? entities : undefined,
+									}),
+									{ evenAfterDeadline: true },
+								);
 							};
 
 							// Send visual media (photos + videos) first, carrying the caption.
@@ -415,12 +707,16 @@ export class MessageRoute extends BaseRoute {
 							// Voice notes cannot be grouped into albums — send each as
 							// its own message, with the caption on the first one only.
 							for (let i = 0; i < voiceMedia.length; i++) {
-								await sendGroup([voiceMedia[i]], i === 0 ? message : "");
+								await sendGroup(
+									[voiceMedia[i]],
+									i === 0 ? message : "",
+									voiceMedia.length > 1 ? ` ${i + 1}/${voiceMedia.length}` : "",
+								);
 							}
 
 							return sent;
 						},
-					);
+					));
 
 					new SuccessResponse(results, "Message sent successfully").send(reply);
 				} catch (error: unknown) {
@@ -573,8 +869,21 @@ export class MessageRoute extends BaseRoute {
 					);
 				}
 
+				// With downloadMedia the whole request gets DownloadAttachments' budget and disconnect
+				// handling; without it, it is unbounded as before.
+				const { budgetMs } = downloadSettings();
+				const control = new DownloadControl({
+					deadlineMs: budgetMs,
+					deadlineMessage: `GetMessages media download did not finish within ${budgetMs} ms`,
+				});
+				const redact = sessionRedactor(sessionId);
+				const stopWatchingCaller = downloadMedia
+					? abortWhenCallerLeaves(reply, control)
+					: () => {};
+
 				try {
-					const result = await this.withTelegramSession(
+					if (downloadMedia) control.throwIfAborted();
+					const work = this.withTelegramSession(
 						sessionId,
 						async (clientService) => {
 							const tc = clientService.getClient();
@@ -620,7 +929,13 @@ export class MessageRoute extends BaseRoute {
 								rawMessages.map(async (msg) => {
 									if (!(msg instanceof Api.Message)) return;
 									const peerId = channel ?? sessionId;
-									const entries = await downloadAndUploadToS3(tc, msg, peerId);
+									const entries = await downloadAndUploadToS3(tc, msg, peerId, {
+										control,
+										session: sessionTag(sessionId),
+										logPeer: channel ?? "private",
+										redact,
+										skipOversized: true,
+									});
 									if (entries.length > 0) {
 										attachmentsMap.set(msg.id, entries);
 									}
@@ -644,12 +959,14 @@ export class MessageRoute extends BaseRoute {
 							return serialized;
 						},
 					);
+					const result = downloadMedia ? await control.race(work) : await work;
 
-					new SuccessResponse(result, "Messages fetched successfully").send(
-						reply,
-					);
+					sendIfConnected(reply, new SuccessResponse(result, "Messages fetched successfully"));
 				} catch (error: unknown) {
-					ErrorResponse.fromError(error).send(reply);
+					sendIfConnected(reply, downloadErrorResponse(error, redact));
+				} finally {
+					stopWatchingCaller();
+					control.abort(abortedError("GetMessages already answered"));
 				}
 			},
 		);
@@ -816,6 +1133,12 @@ export class MessageRoute extends BaseRoute {
 		 *
 		 * - Omit `channel` for private chats and basic groups.
 		 * - Supply `channel` for supergroups and channels.
+		 *
+		 * Answers 504 once DOWNLOAD_ATTACHMENTS_BUDGET_MS runs out (kept under the
+		 * 60 s proxy limit), 429 FLOOD_WAIT_N on a flood wait above
+		 * DOWNLOAD_FLOOD_WAIT_THRESHOLD_SECONDS and 413 FILE_TOO_LARGE above
+		 * DOWNLOAD_MAX_FILE_BYTES; downloads stop then, and when the caller disconnects.
+		 * A shorter flood wait is slept through within the budget.
 		 */
 		fastify.post(
 			"/messages/DownloadAttachments",
@@ -846,67 +1169,39 @@ export class MessageRoute extends BaseRoute {
 					).send(reply);
 				}
 
+				const startedAt = Date.now();
+				const session = sessionTag(sessionId);
+				const redact = sessionRedactor(sessionId);
+				const { budgetMs } = downloadSettings();
+				const control = new DownloadControl({
+					deadlineMs: budgetMs,
+					deadlineMessage: `DownloadAttachments did not finish within ${budgetMs} ms`,
+				});
+				const stopWatchingCaller = abortWhenCallerLeaves(reply, control);
+				const logRequest = (outcome: string, status: number, detail = "") =>
+					console[status === 200 ? "log" : "warn"](
+						`[DownloadAttachments] request session=${session} peer=${logSafe(peer)} messages=${logSafe(String(messageIds))} outcome=${outcome} status=${status} ms=${Date.now() - startedAt}${detail}`,
+					);
+
 				try {
-					const result = await this.withTelegramSession(
-						sessionId,
-						async (clientService) => {
+					control.throwIfAborted();
+					const result = await control.race(
+						this.withTelegramSession(sessionId, async (clientService) => {
 							const tc = clientService.getClient();
+							const rawMessages = await fetchMessages(tc, peer, channel, messageIds);
+							control.throwIfAborted();
 
-							let resolvedPeer: Awaited<
-								ReturnType<typeof tc.getInputEntity>
-							>;
-							try {
-								resolvedPeer = await tc.getInputEntity(peer);
-							} catch {
-								await tc.getDialogs({ limit: 200 });
-								resolvedPeer = await tc.getInputEntity(peer);
-							}
-
-							const inputIds = messageIds.map(
-								(msgId) => new Api.InputMessageID({ id: msgId }),
-							);
-
-							let rawResult: Api.messages.TypeMessages;
-							if (channel) {
-								let resolvedChannel: Awaited<
-									ReturnType<typeof tc.getInputEntity>
-								>;
-								try {
-									resolvedChannel = await tc.getInputEntity(channel);
-								} catch {
-									await tc.getDialogs({ limit: 200 });
-									resolvedChannel = await tc.getInputEntity(channel);
-								}
-								rawResult = await tc.invoke(
-									new Api.channels.GetMessages({
-										channel: resolvedChannel,
-										id: inputIds,
-									}),
-								);
-							} else {
-								rawResult = await tc.invoke(
-									new Api.messages.GetMessages({ id: inputIds }),
-								);
-							}
-
-							const rawMessages: Api.TypeMessage[] =
-								"messages" in rawResult
-									? (rawResult.messages as Api.TypeMessage[])
-									: [];
-
-							const results: Array<{
-								messageId: number;
-								attachments: Array<{
-									file_unique_id: string;
-									file_type: string;
-									url: string;
-								}>;
-							}> = [];
+							const results: Array<{ messageId: number; attachments: S3Attachment[] }> = [];
 
 							await Promise.all(
 								rawMessages.map(async (msg) => {
 									if (!(msg instanceof Api.Message)) return;
-									const attachments = await downloadAndUploadToS3(tc, msg, peer);
+									const attachments = await downloadAndUploadToS3(tc, msg, peer, {
+										control,
+										session,
+										logPeer: peer,
+										redact,
+									});
 									if (attachments.length > 0) {
 										results.push({
 											messageId: msg.id,
@@ -917,18 +1212,118 @@ export class MessageRoute extends BaseRoute {
 							);
 
 							return results;
-						},
+						}),
 					);
 
-			new SuccessResponse(
-					result,
-					"Attachments downloaded and uploaded successfully",
-				).send(reply);
-			} catch (error: unknown) {
-				ErrorResponse.fromError(error).send(reply);
-			}
-		},
-	);
+					sendIfConnected(
+						reply,
+						new SuccessResponse(result, "Attachments downloaded and uploaded successfully"),
+					);
+					logRequest("done", 200);
+				} catch (error: unknown) {
+					const response = downloadErrorResponse(error, redact);
+					logRequest(
+						control.isOwnAbort(error) ? "aborted" : "failed",
+						response.statusCode,
+						` error=${logText(response.message)}`,
+					);
+					sendIfConnected(reply, response);
+				} finally {
+					stopWatchingCaller();
+					// Stops sibling downloads still running after one of them failed.
+					control.abort(abortedError("DownloadAttachments already answered"));
+				}
+			},
+		);
+
+		/**
+		 * Starts (or joins) a background download of one message's attachments to
+		 * S3 and answers within DOWNLOAD_START_GRACE_MS: `done` with the URLs when
+		 * it finished in time (e.g. already on S3), else `running` with a job id
+		 * for GetDownloadStatus.
+		 */
+		fastify.post(
+			"/messages/StartDownloadAttachments",
+			async (request: FastifyRequest, reply: FastifyReply) => {
+				const { sessionId, peer, messageId, channel } = (request.body ?? {}) as {
+					sessionId?: string;
+					peer?: string;
+					messageId?: number;
+					channel?: string;
+				};
+
+				if (
+					!sessionId ||
+					!peer ||
+					typeof messageId !== "number" ||
+					!Number.isInteger(messageId) ||
+					messageId <= 0
+				) {
+					return new ErrorResponse(
+						"sessionId, peer and messageId are required",
+						400,
+					).send(reply);
+				}
+
+				if (!S3UploadService.isConfigured()) {
+					return new ErrorResponse(
+						"S3 storage is not configured. Set S3_BUCKET, S3_ACCESS_KEY_ID, and S3_SECRET_ACCESS_KEY.",
+						500,
+					).send(reply);
+				}
+
+				const session = sessionTag(sessionId);
+				const redact = sessionRedactor(sessionId);
+				const job = this.downloadJobs.start({
+					key: JSON.stringify([sessionId, peer, messageId, channel ?? null]),
+					sessionKey: sessionId,
+					messageId,
+					logLabel: `session=${session} peer=${logSafe(peer)} message=${messageId}`,
+					redact,
+					run: (control, downloadSlot) =>
+						this.withTelegramSession(sessionId, async (clientService) => {
+							control.progress();
+							const tc = clientService.getClient();
+							const [msg] = await fetchMessages(tc, peer, channel, [messageId]);
+							control.throwIfAborted();
+							control.progress();
+							if (!(msg instanceof Api.Message)) return [];
+							return downloadAndUploadToS3(tc, msg, peer, {
+								control,
+								session,
+								logPeer: peer,
+								redact,
+								downloadSlot,
+							});
+						}),
+				});
+
+				const view = await this.downloadJobs.waitFor(
+					job,
+					downloadSettings().startGraceMs,
+				);
+				sendIfConnected(reply, new SuccessResponse(view, downloadStatusMessage(view)));
+			},
+		);
+
+		/** Current state of a StartDownloadAttachments job; 404 once it expired or never existed. */
+		fastify.post(
+			"/messages/GetDownloadStatus",
+			async (request: FastifyRequest, reply: FastifyReply) => {
+				const { jobId } = (request.body ?? {}) as { jobId?: string };
+
+				if (!jobId || typeof jobId !== "string") {
+					return new ErrorResponse("jobId is required", 400).send(reply);
+				}
+
+				const job = this.downloadJobs.find(jobId);
+				if (!job) {
+					return new ErrorResponse("Download job not found or expired", 404).send(reply);
+				}
+
+				new SuccessResponse(job.view, downloadStatusMessage(job.view)).send(reply);
+			},
+		);
 
 	/**
 	 * Returns the conversation history for a given peer.
