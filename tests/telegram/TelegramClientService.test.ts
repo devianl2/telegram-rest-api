@@ -397,6 +397,49 @@ describe("a reconnect finishing next to an end of the same session", () => {
 		expect(destroy).not.toHaveBeenCalled();
 		expect(TelegramClientService.create).toHaveBeenCalledTimes(1);
 	});
+
+	it("answers that a session is reconnecting while its watchdog connects it, and that it is not once it is pooled", async () => {
+		const watchdog = new TelegramSessionWatchdog();
+		watchdog.start();
+		try {
+			const connect = deferred<unknown>();
+			connectAnswer = connect.promise;
+
+			const reconnecting = reconnect(watchdog);
+			await flushEverything();
+
+			expect(TelegramClientService.isReconnecting("session-1")).toBe(true);
+			expect(TelegramClientService.isReconnecting("another-session")).toBe(false);
+
+			connect.resolve(undefined);
+			await reconnecting;
+
+			expect(TelegramClientService.isPooled("session-1")).toBe(true);
+			expect(TelegramClientService.isReconnecting("session-1")).toBe(false);
+		} finally {
+			watchdog.stop();
+		}
+	});
+
+	it("keeps answering that a session is reconnecting after a failed attempt, until it is connected again", async () => {
+		const watchdog = new TelegramSessionWatchdog();
+		watchdog.start();
+		try {
+			connectAnswer = Promise.reject(Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }));
+			connectAnswer.catch(() => {});
+
+			await reconnect(watchdog);
+
+			expect(TelegramClientService.isPooled("session-1")).toBe(false);
+			expect(TelegramClientService.isReconnecting("session-1")).toBe(true);
+		} finally {
+			watchdog.stop();
+		}
+	});
+
+	it("answers that a session is not reconnecting when no watchdog runs", () => {
+		expect(TelegramClientService.isReconnecting("session-1")).toBe(false);
+	});
 });
 
 describe("TelegramClientService.invalidate", () => {

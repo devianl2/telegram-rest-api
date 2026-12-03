@@ -72,6 +72,7 @@ vi.mock("../../src/telegram/TelegramClientService", () => ({
 		notifySessionEnded: vi.fn(),
 		hasEnded: vi.fn(),
 		sessionProblemListener: undefined,
+		isReconnecting: () => false,
 		create: vi.fn(),
 		addToPool: vi.fn(),
 		removeFromPool: vi.fn(),
@@ -1231,6 +1232,23 @@ describe("TelegramSessionWatchdog reported session problems", () => {
 		expect(
 			(TelegramClientService as unknown as { sessionProblemListener?: unknown }).sessionProblemListener,
 		).toEqual(expect.any(Function));
+	});
+
+	it("registers itself as the checker of sessions that are reconnecting when it starts, and removes it when it stops", async () => {
+		vi.mocked(TelegramClientService.getPooledSessionIds).mockReturnValue([]);
+		vi.mocked(TelegramClientService.getFromPool).mockReturnValue(undefined);
+		notify.mockImplementation(() => new Promise<boolean>(() => {}));
+		addSession("reconnecting", 100, 100);
+
+		void runTick(watchdog);
+		await flushReconnects();
+
+		expect(TelegramClientService.isReconnecting("reconnecting")).toBe(true);
+		expect(TelegramClientService.isReconnecting("unknown")).toBe(false);
+
+		watchdog.stop();
+
+		expect(TelegramClientService.isReconnecting("reconnecting")).toBe(false);
 	});
 
 	it("ends a logged out session as soon as the reprobe confirms it, without waiting for a tick", async () => {

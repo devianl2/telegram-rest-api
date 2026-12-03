@@ -178,6 +178,56 @@ describe("POST /messages/SendMessage session guard", () => {
 		expect(response.statusCode).toBe(200);
 		expect(findSessionRecord).not.toHaveBeenCalled();
 	});
+
+	describe("a session that is reconnecting", () => {
+		it("answers 503 and opens no client for a pooled session", async () => {
+			const { clientService, invoke } = fakeClientService();
+			vi.spyOn(TelegramClientService, "isReconnecting").mockReturnValue(true);
+			vi.spyOn(TelegramClientService, "isPooled").mockReturnValue(true);
+			const initialize = vi.spyOn(TelegramClientService, "initialize").mockResolvedValue(clientService);
+
+			const response = await sendMessage();
+
+			expect(response.statusCode).toBe(503);
+			expect(response.json().message).toBe("Session is reconnecting. Please try again.");
+			expect(initialize).not.toHaveBeenCalled();
+			expect(invoke).not.toHaveBeenCalled();
+		});
+
+		it("answers 503 and opens no temporary client for a stored session that is not pooled", async () => {
+			const { clientService, invoke } = fakeClientService();
+			vi.spyOn(TelegramClientService, "isReconnecting").mockReturnValue(true);
+			vi.spyOn(TelegramClientService, "isPooled").mockReturnValue(false);
+			vi.spyOn(TelegramClientService, "findSessionRecord").mockResolvedValue({
+				callback_url: "https://example.com/callback",
+				telegram_user_id: "42",
+			});
+			const initialize = vi.spyOn(TelegramClientService, "initialize").mockResolvedValue(clientService);
+
+			const response = await sendMessage();
+
+			expect(response.statusCode).toBe(503);
+			expect(response.json().message).toBe("Session is reconnecting. Please try again.");
+			expect(initialize).not.toHaveBeenCalled();
+			expect(invoke).not.toHaveBeenCalled();
+		});
+
+		it("still sends through a temporary client for a stored session that is not pooled and not reconnecting, then destroys it", async () => {
+			const { clientService, destroy } = fakeClientService();
+			vi.spyOn(TelegramClientService, "isReconnecting").mockReturnValue(false);
+			vi.spyOn(TelegramClientService, "isPooled").mockReturnValue(false);
+			vi.spyOn(TelegramClientService, "findSessionRecord").mockResolvedValue({
+				callback_url: "https://example.com/callback",
+				telegram_user_id: "42",
+			});
+			vi.spyOn(TelegramClientService, "initialize").mockResolvedValue(clientService);
+
+			const response = await sendMessage();
+
+			expect(response.statusCode).toBe(200);
+			expect(destroy).toHaveBeenCalledTimes(1);
+		});
+	});
 });
 
 describe("POST /messages/SendMessage voice notes", () => {

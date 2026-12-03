@@ -168,6 +168,7 @@ export class TelegramSessionWatchdog {
 		TelegramClientService.sessionProblemListener = (sessionId, kind, error, requestName) => {
 			void this.handleReportedProblem(sessionId, kind, error, requestName);
 		};
+		TelegramClientService.isReconnecting = (sessionId) => this.isReconnecting(sessionId);
 
 		this.timer = setInterval(() => {
 			this.tick().catch((error) => {
@@ -187,6 +188,7 @@ export class TelegramSessionWatchdog {
 			clearInterval(this.timer);
 			this.timer = null;
 			TelegramClientService.sessionProblemListener = undefined;
+			TelegramClientService.isReconnecting = () => false;
 			console.log("[Watchdog] Stopped");
 		}
 	}
@@ -658,6 +660,13 @@ export class TelegramSessionWatchdog {
 				`[Watchdog] Closing the client of session=${TelegramUtils.hashSession(sessionId).slice(0, 12)} failed: ${TelegramUtils.loggableErrorMessage(error)}`,
 			);
 		});
+	}
+
+	private isReconnecting(sessionId: string): boolean {
+		return (
+			this.reconnectingSessions.has(sessionId) ||
+			this.failedReconnects.has(sessionId)
+		);
 	}
 
 	private logAtMostEvery(

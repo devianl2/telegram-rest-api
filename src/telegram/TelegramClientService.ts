@@ -52,6 +52,8 @@ export class TelegramClientService implements TelegramClientInterface {
 		  ) => void)
 		| undefined;
 
+	static isReconnecting: (sessionId: string) => boolean = () => false;
+
 	// ── Instance State ─────────────────────────────────────────────────
 
 	private readonly client: TelegramClient;

@@ -7,6 +7,8 @@ export abstract class BaseRoute {
 	/**
 	 * Resolves a Telegram client for the given session and executes the
 	 * operation. Temporary (non-pooled) clients are destroyed after use.
+	 * A session the watchdog is reconnecting is answered with 503 and gets no
+	 * client of its own.
 	 * A session Telegram rejects is not ended here: the error is reported to
 	 * the watchdog, which ends the session at once and keeps its row.
 	 * Caution: Use this method for authorized sessions only (E.g send message, get user info, logout, etc.).
@@ -15,6 +17,11 @@ export abstract class BaseRoute {
 		sessionId: string,
 		operation: (client: TelegramClientService) => Promise<T>,
 	): Promise<T> {
+		if (TelegramClientService.isReconnecting(sessionId)) {
+			throw Object.assign(new Error("Session is reconnecting. Please try again."), {
+				code: 503,
+			});
+		}
 		if (!TelegramClientService.isPooled(sessionId)) {
 			const sessionRecord = await TelegramClientService.findSessionRecord(sessionId).catch(
 				(error: unknown) => {
