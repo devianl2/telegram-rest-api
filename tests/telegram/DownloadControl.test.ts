@@ -3,6 +3,10 @@ import { TelegramClient } from "teleproto";
 import {
 	DownloadControl,
 	DownloadTimeoutError,
+	FloodWaitDownloadError,
+	downloadSettings,
+	floodWaitBehindTimeout,
+	floodWaitToReport,
 	schedulerFloodWaitSeconds,
 	sessionRedactor,
 } from "../../src/telegram/DownloadControl";
@@ -115,6 +119,49 @@ describe("DownloadControl stall clock", () => {
 		expect(subject.signal.aborted).toBe(false);
 		vi.advanceTimersByTime(1);
 		expect(subject.signal.aborted).toBe(true);
+	});
+});
+
+describe("flood wait threshold", () => {
+	afterEach(() => {
+		vi.unstubAllEnvs();
+	});
+
+	it("reports a wait only above DOWNLOAD_FLOOD_WAIT_THRESHOLD_SECONDS, 10 s by default", () => {
+		expect(floodWaitToReport(10)).toBe(0);
+		expect(floodWaitToReport(11)).toBe(11);
+		vi.stubEnv("DOWNLOAD_FLOOD_WAIT_THRESHOLD_SECONDS", "3");
+		expect(floodWaitToReport(3)).toBe(0);
+		expect(floodWaitToReport(4)).toBe(4);
+	});
+
+	it("is capped at half the stall limit", () => {
+		vi.stubEnv("DOWNLOAD_FLOOD_WAIT_THRESHOLD_SECONDS", "60");
+		vi.stubEnv("DOWNLOAD_JOB_STALL_MS", "20000");
+
+		expect(downloadSettings().floodWaitThresholdSeconds).toBe(10);
+	});
+
+	it("is 0 when the stall limit is under 2 s, so any wait refuses a new download", () => {
+		vi.stubEnv("DOWNLOAD_JOB_STALL_MS", "1500");
+
+		expect(downloadSettings().floodWaitThresholdSeconds).toBe(0);
+		expect(floodWaitToReport(1)).toBe(1);
+	});
+
+	it.each([
+		["a short wait on the download's own DC", "the flood", "2:download", 5_000, FloodWaitDownloadError, 5],
+		["a short wait on another DC", "the timeout", "4:download", 5_000, DownloadTimeoutError, undefined],
+		["a long wait on another DC", "the flood", "4:download", 42_000, FloodWaitDownloadError, 42],
+	])("on a timeout beside %s, reports %s", (_wait, _outcome, key, waitMs, expected, retryAfter) => {
+		const client = clientWith({ _balances: new Map([[key, { floodWaitUntil: Date.now() + waitMs }]]) });
+		const subject = new DownloadControl({ deadlineMs: 600_000, deadlineMessage: "cap" });
+		subject.track(() => floodWaitBehindTimeout(client, 2));
+
+		subject.abort(new DownloadTimeoutError("Download made no progress for 30000 ms"));
+
+		expect(subject.reason).toBeInstanceOf(expected);
+		expect((subject.reason as Partial<FloodWaitDownloadError>).retryAfter).toBe(retryAfter);
 	});
 });
 
