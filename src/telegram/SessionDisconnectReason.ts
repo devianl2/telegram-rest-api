@@ -20,6 +20,7 @@ export class SessionDisconnectReason {
 	static readonly RECEIVING_UPDATES_STALLED = "receiving_updates_stalled";
 	static readonly RECONNECTING = "reconnecting";
 	static readonly RECONNECT_FAILED = "reconnect_failed";
+	static readonly RECONNECTED = "reconnected";
 
 	static fromError(error: unknown, connected: boolean): string {
 		const telegramErrorCode = TelegramUtils.telegramErrorCode(error);
