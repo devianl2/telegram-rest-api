@@ -1,8 +1,10 @@
-import { Api, TelegramClient, utils } from "teleproto";
+import { Api, TelegramClient, errors, utils } from "teleproto";
 import { CustomFile } from "teleproto/client/uploads";
 import { strippedPhotoToJpg } from "teleproto/Utils";
 import bigInt from "big-integer";
 import mime from "mime-types";
+import { createHash } from "node:crypto";
+import type { SendTrace } from "./SendTrace";
 
 export type MediaType = "photo" | "video" | "file" | "voice";
 
@@ -94,7 +96,36 @@ async function buildMentionEntity(
 	});
 }
 
+export type SessionProblemKind = "logged_out" | "frozen";
+
 export class TelegramUtils {
+	static loggableErrorMessage(error: unknown): string {
+		if (error instanceof Error && error.cause instanceof Error) return error.cause.message;
+		return error instanceof Error ? error.message : "unknown error";
+	}
+
+	static floodWaitSeconds(error: unknown): number | null {
+		return error instanceof errors.FloodWaitError ? error.seconds : null;
+	}
+
+	static classifySessionError(error: unknown): SessionProblemKind | null {
+		if (TelegramUtils.isCredentialError(error)) return "logged_out";
+		return TelegramUtils.telegramErrorCode(error) === "FROZEN_METHOD_INVALID" ? "frozen" : null;
+	}
+
+	static telegramErrorCode(error: unknown): string | null {
+		if (!(error instanceof Error) || !("errorMessage" in error)) return null;
+
+		const errorMessage = (error as Error & { errorMessage: unknown }).errorMessage;
+		return typeof errorMessage === "string" && /^[A-Z][A-Z0-9_]*$/.test(errorMessage)
+			? errorMessage
+			: null;
+	}
+
+	static hashSession(sessionId: string): string {
+		return createHash("sha256").update(sessionId, "utf8").digest("hex");
+	}
+
 	static withTimeout<T>(
 		promise: Promise<T>,
 		ms: number,
@@ -144,12 +175,16 @@ export class TelegramUtils {
 	 */
 	static async downloadFromUrl(
 		url: string,
+		signal?: AbortSignal,
 	): Promise<{ buffer: Buffer; filename: string; mimeType: string }> {
-		const response = await fetch(url);
+		const response = await fetch(url, { signal });
 
 		if (!response.ok) {
+			// The query is dropped: a presigned URL carries its signature there,
+			// and this message reaches the logs.
+			const { origin, pathname } = new URL(url);
 			throw new Error(
-				`Failed to download file from "${url}": ${response.status} ${response.statusText}`,
+				`Failed to download file from "${origin}${pathname}": ${response.status} ${response.statusText}`,
 			);
 		}
 
@@ -166,21 +201,31 @@ export class TelegramUtils {
 	/**
 	 * Downloads a file from `url`, uploads it to Telegram via the provided
 	 * client, and returns the appropriate `InputMedia` constructor based on
-	 * the declared media type.
+	 * the declared media type. With a `trace`, the fetch is cancelled at its
+	 * deadline.
 	 */
 	static async uploadMedia(
 		telegramClient: TelegramClient,
 		url: string,
 		type: MediaType,
 		duration = 0,
+		trace?: SendTrace,
+		part = "",
 	): Promise<Api.TypeInputMedia> {
-		const { buffer, filename, mimeType } =
-			await TelegramUtils.downloadFromUrl(url);
+		const { buffer, filename, mimeType } = trace
+			? await trace.step(
+					`fetch${part}`,
+					() => TelegramUtils.downloadFromUrl(url, trace.signal),
+					{ detail: (file) => `bytes=${file.buffer.length}` },
+				)
+			: await TelegramUtils.downloadFromUrl(url);
 
-		const uploadedFile = await telegramClient.uploadFile({
-			file: new CustomFile(filename, buffer.length, "", buffer),
-			workers: 1,
-		});
+		const upload = () =>
+			telegramClient.uploadFile({
+				file: new CustomFile(filename, buffer.length, "", buffer),
+				workers: 1,
+			});
+		const uploadedFile = trace ? await trace.step(`upload${part}`, upload) : await upload();
 
 		if (type === "photo") {
 			return new Api.InputMediaUploadedPhoto({ file: uploadedFile });

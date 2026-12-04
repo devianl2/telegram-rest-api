@@ -2,6 +2,7 @@ import { eq, and, asc, lte } from "drizzle-orm";
 import { NodePgDatabase } from "drizzle-orm/node-postgres";
 import { DatabaseClient } from "../database/DatabaseClient";
 import { messages, telegramSessions, tenantMessageState } from "../database/schema";
+import { SessionStatus } from "../database/constants/SessionStatus";
 
 const CALLBACK_RETRY_BASE_DELAY_S = parseInt(
 	process.env.CALLBACK_RETRY_BASE_DELAY_SECONDS ?? "5",
@@ -111,7 +112,12 @@ export class DeliveryDispatcher {
 			d
 				.select({ callback_url: telegramSessions.callback_url })
 				.from(telegramSessions)
-				.where(eq(telegramSessions.id, sessionId))
+				.where(
+					and(
+						eq(telegramSessions.id, sessionId),
+						eq(telegramSessions.status, SessionStatus.ACTIVE),
+					),
+				)
 				.limit(1),
 		);
 		const session = sessionRows[0] ?? null;
