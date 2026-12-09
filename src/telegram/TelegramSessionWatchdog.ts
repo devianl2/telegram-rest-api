@@ -119,6 +119,8 @@ export class TelegramSessionWatchdog {
 
 	private readonly lastReconnectStartedAt = new Map<string, number>();
 
+	private readonly handedOverSessionIds = new Set<string>();
+
 	private disconnectedSessionIds = new Set<string>();
 
 	private readonly libraryReconnectFirstSeenAt = new Map<string, number>();
@@ -184,6 +186,7 @@ export class TelegramSessionWatchdog {
 	/** Stops the watchdog timer. */
 	stop(): void {
 		this.waitingReconnects = [];
+		this.handedOverSessionIds.clear();
 		if (this.timer) {
 			clearInterval(this.timer);
 			this.timer = null;
@@ -650,6 +653,7 @@ export class TelegramSessionWatchdog {
 		client: TelegramClientService,
 	): Promise<void> {
 		TelegramClientService.removeFromPool(sessionId, client);
+		this.handedOverSessionIds.add(sessionId);
 		this.failureRuns.delete(sessionId);
 		await this.closeClient(sessionId, client);
 	}
@@ -663,9 +667,17 @@ export class TelegramSessionWatchdog {
 	}
 
 	private isReconnecting(sessionId: string): boolean {
+		if (this.reconnectingSessions.has(sessionId) || this.failedReconnects.has(sessionId)) {
+			return true;
+		}
+		// The hand-over mark and queue entry of an ended session stay until the next
+		// revive pass; without this check the session would answer 503 until then.
+		if (TelegramClientService.hasEnded(sessionId)) return false;
+		// Handed-over sessions, and queued ones that are not pooled, have an active row but no
+		// pooled client until their reconnect starts, so a request would open a second client.
 		return (
-			this.reconnectingSessions.has(sessionId) ||
-			this.failedReconnects.has(sessionId)
+			this.handedOverSessionIds.has(sessionId) ||
+			this.waitingReconnects.some((session) => session.session_id === sessionId)
 		);
 	}
 
@@ -701,7 +713,10 @@ export class TelegramSessionWatchdog {
 	 */
 	private async reviveDeadSessions(): Promise<void> {
 		const serverName = process.env.SERVER_NAME ?? "";
-		if (!serverName) return;
+		if (!serverName) {
+			this.handedOverSessionIds.clear();
+			return;
+		}
 
 		for (const { rowId, startedAt } of this.reconnectingSessions.values()) {
 			if (Date.now() - startedAt >= SLOW_RECONNECT_MS) {
@@ -789,6 +804,9 @@ export class TelegramSessionWatchdog {
 
 		const previouslyDisconnectedSessionIds = this.disconnectedSessionIds;
 		this.disconnectedSessionIds = new Set(notConnected.map((session) => session.session_id));
+		for (const sessionId of this.handedOverSessionIds) {
+			if (!this.disconnectedSessionIds.has(sessionId)) this.handedOverSessionIds.delete(sessionId);
+		}
 
 		this.waitingReconnects = dueForReconnect.sort(
 			(first, second) =>
@@ -958,6 +976,7 @@ export class TelegramSessionWatchdog {
 			}
 		} finally {
 			this.reconnectingSessions.delete(sessionId);
+			this.handedOverSessionIds.delete(sessionId);
 		}
 	}
 
