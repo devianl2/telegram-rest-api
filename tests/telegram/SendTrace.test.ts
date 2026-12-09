@@ -73,6 +73,79 @@ describe("SendTrace", () => {
 		await outcome;
 
 		expect(trace.signal.aborted).toBe(true);
+		expect(trace.signal.reason).toBeInstanceOf(SendTimeoutError);
+	});
+
+	it("aborts the other downloads when one album part fails, and passes the part's error on", async () => {
+		const trace = new SendTrace("user=1 peer=2", 1000, false);
+		const notFound = new Error("HTTP 404");
+		const stalled = new Promise<never>((_, reject) => {
+			trace.signal.addEventListener("abort", () => reject(trace.signal.reason));
+		});
+
+		const outcome = trace.run(() => Promise.all([Promise.reject(notFound), stalled])).catch((e: unknown) => e);
+
+		expect(await outcome).toBe(notFound);
+		expect(trace.signal.aborted).toBe(true);
+		await expect(stalled).rejects.not.toBeInstanceOf(SendTimeoutError);
+	});
+
+	it("starts no further step of a sibling album part once another part has failed", async () => {
+		const trace = new SendTrace("user=1 peer=2", 1000, true);
+		const notFound = new Error("HTTP 404");
+		const upload = vi.fn().mockResolvedValue("file");
+		let finishFetch: (value: string) => void = () => {};
+		let sibling: Promise<unknown> = Promise.resolve();
+
+		const outcome = trace
+			.run(() => {
+				sibling = (async () => {
+					await trace.step("fetch 2/2", () => new Promise<string>((resolve) => { finishFetch = resolve; }));
+					return trace.step("upload 2/2", upload);
+				})();
+				return Promise.all([trace.step("fetch 1/2", () => Promise.reject(notFound)), sibling]);
+			})
+			.catch((e: unknown) => e);
+		expect(await outcome).toBe(notFound);
+		finishFetch("bytes");
+		const siblingError = await sibling.catch((e: unknown) => e);
+
+		expect(upload).not.toHaveBeenCalled();
+		expect(siblingError).not.toBeInstanceOf(SendTimeoutError);
+		expect(log).toHaveBeenCalledWith(expect.stringContaining("step=upload 2/2 skipped after another step failed"));
+		expect(warn).not.toHaveBeenCalledWith(expect.stringContaining("did not finish"));
+	});
+
+	it("runs an evenAfterDeadline step after another part has failed", async () => {
+		const trace = new SendTrace("user=1 peer=2", 1000, false);
+		const capture = vi.fn().mockResolvedValue(undefined);
+		let finishSend: () => void = () => {};
+		let sibling: Promise<unknown> = Promise.resolve();
+
+		const outcome = trace
+			.run(() => {
+				sibling = (async () => {
+					await trace.step("SendMedia 2/2", () => new Promise<void>((resolve) => { finishSend = resolve; }));
+					await trace.step("capture", capture, { evenAfterDeadline: true });
+				})();
+				return Promise.all([Promise.reject(new Error("HTTP 404")), sibling]);
+			})
+			.catch(() => {});
+		await outcome;
+		finishSend();
+		await sibling;
+
+		expect(capture).toHaveBeenCalledTimes(1);
+	});
+
+	it("leaves its signal alone after work that succeeds", async () => {
+		const trace = new SendTrace("user=1 peer=2", 1000, false);
+
+		await trace.run(async () => "sent");
+		await vi.advanceTimersByTimeAsync(5000);
+
+		expect(trace.signal.aborted).toBe(false);
+		expect(warn).not.toHaveBeenCalled();
 	});
 
 	it("logs a start and a done line per step only when verbose", async () => {
