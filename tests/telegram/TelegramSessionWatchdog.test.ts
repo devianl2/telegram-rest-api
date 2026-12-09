@@ -3186,6 +3186,125 @@ describe("TelegramSessionWatchdog in-place reconnects", () => {
 		});
 	});
 
+	describe("a session waiting for its reconnect to start", () => {
+		const isReconnecting = (sessionId: string) => TelegramClientService.isReconnecting(sessionId);
+
+		beforeEach(() => {
+			watchdog.start();
+		});
+
+		// The hand-over happens in the probe round, but the reconnect only starts
+		// after the slowest probe of that round, ten seconds later.
+		async function handOverWhileAnotherProbeIsSlow(): Promise<FakeSession> {
+			const lost = addNeitherConnectedNorDeadSession("lost");
+			addPooledSession("slow").probeDelayMs = 10_000;
+			void runTick(watchdog);
+			await vi.advanceTimersByTimeAsync(31_000);
+			void runTick(watchdog);
+			await vi.advanceTimersByTimeAsync(1_000);
+			expect(pooledSessionIds.has("lost")).toBe(false);
+			expect(createCallsOf("lost")).toBe(0);
+			return lost;
+		}
+
+		function addQueuedSessions(): void {
+			for (let index = 0; index < 11; index++) {
+				addUnpooledSession(`down-${index}`, () => new Promise(() => {}));
+			}
+		}
+
+		it("is reported as reconnecting once it is out of the pool, before its reconnect starts", async () => {
+			const lost = await handOverWhileAnotherProbeIsSlow();
+			connectNeverSettles(lost);
+
+			expect(isReconnecting("lost")).toBe(true);
+
+			await vi.advanceTimersByTimeAsync(10_000);
+
+			expect(createCallsOf("lost")).toBe(1);
+			expect(isReconnecting("lost")).toBe(true);
+		});
+
+		it("is no longer reported as reconnecting once its reconnect succeeds", async () => {
+			await handOverWhileAnotherProbeIsSlow();
+			expect(isReconnecting("lost")).toBe(true);
+
+			await vi.advanceTimersByTimeAsync(10_000);
+
+			expect(pooledSessionIds.has("lost")).toBe(true);
+			expect(isReconnecting("lost")).toBe(false);
+		});
+
+		it("is no longer reported as reconnecting when it is logged out before its reconnect starts", async () => {
+			await handOverWhileAnotherProbeIsSlow();
+			expect(isReconnecting("lost")).toBe(true);
+
+			vi.mocked(TelegramClientService.hasEnded).mockImplementation((sessionId) => sessionId === "lost");
+			rowOf("lost").status = "disconnecting";
+
+			expect(isReconnecting("lost")).toBe(false);
+		});
+
+		it("is no longer reported as reconnecting when its row is gone by the time the reconnects are picked", async () => {
+			await handOverWhileAnotherProbeIsSlow();
+			expect(isReconnecting("lost")).toBe(true);
+
+			sessionRows.splice(sessionRows.indexOf(rowOf("lost")), 1);
+			await vi.advanceTimersByTimeAsync(10_000);
+
+			expect(createCallsOf("lost")).toBe(0);
+			expect(isReconnecting("lost")).toBe(false);
+		});
+
+		it("is no longer reported as reconnecting when no server name is set, since nothing would reconnect it", async () => {
+			const serverName = process.env.SERVER_NAME;
+			try {
+				await handOverWhileAnotherProbeIsSlow();
+				expect(isReconnecting("lost")).toBe(true);
+
+				process.env.SERVER_NAME = "";
+				await vi.advanceTimersByTimeAsync(10_000);
+
+				expect(isReconnecting("lost")).toBe(false);
+			} finally {
+				process.env.SERVER_NAME = serverName;
+			}
+		});
+
+		it("is reported as reconnecting while it waits in the queue for a free slot", async () => {
+			addQueuedSessions();
+
+			await tickNow();
+
+			expect(createCallsOf("down-9")).toBe(1);
+			expect(createCallsOf("down-10")).toBe(0);
+			expect(isReconnecting("down-10")).toBe(true);
+		});
+
+		it("is no longer reported as reconnecting when it is logged out while queued", async () => {
+			addQueuedSessions();
+			await tickNow();
+			expect(isReconnecting("down-10")).toBe(true);
+
+			vi.mocked(TelegramClientService.hasEnded).mockImplementation((sessionId) => sessionId === "down-10");
+
+			expect(isReconnecting("down-10")).toBe(false);
+		});
+
+		it("is no longer reported as reconnecting once a later tick no longer queues it", async () => {
+			addQueuedSessions();
+			await tickNow();
+			expect(isReconnecting("down-10")).toBe(true);
+
+			sessionRows.splice(sessionRows.indexOf(rowOf("down-10")), 1);
+			await vi.advanceTimersByTimeAsync(30_000);
+			await tickNow();
+
+			expect(createCallsOf("down-10")).toBe(0);
+			expect(isReconnecting("down-10")).toBe(false);
+		});
+	});
+
 	describe("when more than half of the active sessions are not connected", () => {
 		it("ends nobody and counts nothing, keeps attempting every two minutes and tells Chat-X once per session", async () => {
 			addHealthySessions(4);
