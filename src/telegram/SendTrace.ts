@@ -59,7 +59,7 @@ export class SendTrace {
 		private readonly verbose: boolean,
 	) {}
 
-	/** Aborts at the deadline; for work that can be cancelled (the S3 fetch). */
+	/** Aborts at the deadline or when `run` fails; for work that can be cancelled (the S3 fetch). */
 	get signal(): AbortSignal {
 		return this.controller.signal;
 	}
@@ -80,6 +80,11 @@ export class SendTrace {
 		work.catch(() => {});
 		try {
 			return await Promise.race([work, deadline]);
+		} catch (error) {
+			// Album parts download in parallel: once one fails, the deadline timer
+			// is cleared below and nothing else would stop the others' fetches.
+			this.controller.abort(new Error("Send abandoned after another step failed"));
+			throw error;
 		} finally {
 			clearTimeout(timer);
 		}
@@ -88,7 +93,8 @@ export class SendTrace {
 	/**
 	 * Runs one step. After the deadline no new step starts (unless
 	 * `evenAfterDeadline`), so an upload that finishes late is not followed by
-	 * a send the caller was told had failed.
+	 * a send the caller was told had failed. The same holds once `run` has
+	 * failed on another step.
 	 */
 	async step<T>(
 		name: string,
@@ -98,6 +104,12 @@ export class SendTrace {
 		if (this.expired && !options.evenAfterDeadline) {
 			console.warn(`[Send] ${this.label} step=${name} skipped after the deadline`);
 			throw new SendTimeoutError(this.budgetMs, []);
+		}
+		// Aborted without expiring: run already rejected with another step's
+		// error, so this one only lands in abandoned work.
+		if (this.signal.aborted && !options.evenAfterDeadline) {
+			this.info(`step=${name} skipped after another step failed`);
+			throw this.signal.reason;
 		}
 		const stepStartedAt = Date.now();
 		this.stepStarted = true;
