@@ -1,0 +1,1 @@
+ALTER TABLE "telegram_sessions" ADD COLUMN "disconnect_reason" varchar(100);

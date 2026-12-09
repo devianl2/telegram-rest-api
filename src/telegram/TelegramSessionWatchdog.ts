@@ -1,13 +1,11 @@
 import { Api } from "teleproto";
-import { eq, and } from "drizzle-orm";
+import { eq, and, inArray, isNull } from "drizzle-orm";
 import { TelegramClientService } from "./TelegramClientService";
-import { TelegramUtils } from "./TelegramUtils";
+import { TelegramUtils, type SessionProblemKind } from "./TelegramUtils";
 import { DatabaseClient } from "../database/DatabaseClient";
 import { SessionStatus } from "../database/constants/SessionStatus";
-import {
-	SessionCallbackService,
-	type SessionLifecycleReason,
-} from "../services/SessionCallbackService";
+import { SessionCallbackService } from "../services/SessionCallbackService";
+import { SessionDisconnectReason, SessionEndTrigger } from "./SessionDisconnectReason";
 import { telegramSessions } from "../database/schema";
 
 interface TelegramSessionRecord {
@@ -15,6 +13,8 @@ interface TelegramSessionRecord {
 	session_id: string;
 	telegram_user_id: string;
 	callback_url: string;
+	status: string;
+	disconnect_reason: string | null;
 }
 
 /**
@@ -24,26 +24,39 @@ interface TelegramSessionRecord {
  * Three scenarios are handled on every tick:
  *
  * 1. **Stale pool entry** — a session is pooled but the user has logged out
- *    (e.g. revoked from another device). The client is destroyed, removed from
- *    the pool, and the database record is marked as revoked.
+ *    (e.g. revoked from another device). The session is ended: the database
+ *    record is marked as disconnecting and Chat-X is told. A pooled session
+ *    that is connected but stays unanswered for several minutes is not ended:
+ *    its client is closed and the session is reconnected like a dead one.
  *
  * 2. **Stalled session** — a session is pooled and authorized, but its update
  *    position stays behind the server for several minutes. It is disconnected
  *    so the owner can reconnect, unless most of the pool is behind, which
  *    points to a Telegram issue rather than to one session.
  *
- * 3. **Dead session** — a session is active in the database but absent from
- *    the pool (e.g. the process crashed and restarted without a full restore,
- *    or the connection dropped silently). The session is re-initialized and
- *    added back to the pool automatically, unless its credential error is
- *    already confirmed: then only its disconnect callback is sent again
- *    until Chat-X accepts it.
+ * 3. **Session that is not connected** — a session is active in the database
+ *    but absent from the pool (e.g. the process crashed and restarted without
+ *    a full restore) or pooled with a dead connection. It is reconnected in
+ *    place at minute 0, 2 and 4, each attempt being a connect plus one probe,
+ *    and ended when the third attempt fails, unless most active sessions are
+ *    not connected, which points to a network issue. Chat-X is told once when
+ *    the first attempt fails and once when the session is connected again. A
+ *    session already marked disconnecting is not reconnected: only its end
+ *    callback is sent again until Chat-X accepts it.
  *
  * The check interval is controlled by `WATCHDOG_INTERVAL_SECONDS` in the
  * environment file (default: 60 seconds).
  */
 const REVOKE_AFTER_FAILING_MS = 3 * 60_000;
 const REVOKE_AFTER_FAILED_CHECKS = 3;
+
+const MAX_CONCURRENT_RECONNECTS = 10;
+const SLOW_RECONNECT_MS = 3 * 60_000;
+const RECONNECT_RETRY_INTERVAL_MS = 2 * 60_000;
+const REVOKE_AFTER_FAILED_RECONNECTS = 3;
+const RECONNECT_ATTEMPT_DEADLINE_MS = 45_000;
+const RECONNECT_TIMEOUT_MESSAGE = `Connection to Telegram timed out after ${RECONNECT_ATTEMPT_DEADLINE_MS / 1000}s`;
+const LIBRARY_RECONNECT_GRACE_MS = 30_000;
 
 const STALL_CONFIRM_MS = 5 * 60_000;
 const TICK_OVERRUN_LOG_INTERVAL_MS = 5 * 60_000;
@@ -60,15 +73,20 @@ const PROBE_TIMEOUT_MS = 15_000;
  * key) are definitive verdicts from Telegram, so they get a short bounded
  * confirmation — at most {@link CREDENTIAL_MAX_RETRIES} retries spaced
  * {@link CREDENTIAL_RETRY_DELAY_MS} apart — after which the session is
- * reported to Chat-X as disconnected and, once that callback is accepted,
- * invalidated. Until it is accepted the session stays and only the callback
- * is sent again on the next tick; the confirmation is not repeated.
+ * ended through {@link TelegramClientService.invalidate}, which marks the
+ * session disconnecting first and then tells Chat-X. Until Chat-X accepts,
+ * only the callback is sent again on the next tick; the confirmation is not
+ * repeated.
  */
 const CREDENTIAL_MAX_RETRIES = 2;
 const CREDENTIAL_RETRY_DELAY_MS = 5_000;
 
 /** Result of a single authorization probe. */
-type ProbeOutcome = "authorized" | "credential_error" | "transient_error";
+type ProbeOutcome =
+	| "authorized"
+	| "credential_error"
+	| "transient_error"
+	| "rate_limited";
 
 interface SessionInfo {
 	id: bigint;
@@ -88,7 +106,28 @@ export class TelegramSessionWatchdog {
 
 	private readonly probeErrors = new Map<string, unknown>();
 
-	private readonly confirmedCredentialErrors = new Map<string, unknown>();
+	private readonly rateLimitedUntil = new Map<string, number>();
+
+	private readonly sessionsUnderConfirmation = new Set<string>();
+
+	private readonly reconnectingSessions = new Map<string, { rowId: bigint; startedAt: number }>();
+
+	private readonly failedReconnects = new Map<
+		string,
+		{ failedAttempts: number; firstFailedAt: number }
+	>();
+
+	private readonly lastReconnectStartedAt = new Map<string, number>();
+
+	private readonly handedOverSessionIds = new Set<string>();
+
+	private disconnectedSessionIds = new Set<string>();
+
+	private readonly libraryReconnectFirstSeenAt = new Map<string, number>();
+
+	private activeSessionCount = 0;
+
+	private waitingReconnects: TelegramSessionRecord[] = [];
 
 	private readonly stallTrackers = new Map<
 		string,
@@ -108,11 +147,12 @@ export class TelegramSessionWatchdog {
 			failingMilliseconds: number;
 			failedChecks: number;
 			lastCountedAt: number | undefined;
+			firstFailedAt: number;
 		}
 	>();
 
 	/** Last lifecycle reason emitted per session, used to avoid callback spam. */
-	private readonly lastEmittedReason = new Map<string, SessionLifecycleReason>();
+	private readonly lastEmittedReason = new Map<string, string>();
 
 	/**
 	 * Starts the watchdog timer.
@@ -127,9 +167,16 @@ export class TelegramSessionWatchdog {
 			parseInt(process.env.WATCHDOG_INTERVAL_SECONDS ?? "60", 10),
 		);
 
+		TelegramClientService.sessionProblemListener = (sessionId, kind, error, requestName) => {
+			void this.handleReportedProblem(sessionId, kind, error, requestName);
+		};
+		TelegramClientService.isReconnecting = (sessionId) => this.isReconnecting(sessionId);
+
 		this.timer = setInterval(() => {
 			this.tick().catch((error) => {
-				console.error("[Watchdog] Unhandled error during tick:", error);
+				console.error(
+					`[Watchdog] Unhandled error during tick: ${TelegramUtils.loggableErrorMessage(error)}`,
+				);
 			});
 		}, intervalSec * 1000);
 
@@ -138,14 +185,78 @@ export class TelegramSessionWatchdog {
 
 	/** Stops the watchdog timer. */
 	stop(): void {
+		this.waitingReconnects = [];
+		this.handedOverSessionIds.clear();
 		if (this.timer) {
 			clearInterval(this.timer);
 			this.timer = null;
+			TelegramClientService.sessionProblemListener = undefined;
+			TelegramClientService.isReconnecting = () => false;
 			console.log("[Watchdog] Stopped");
 		}
 	}
 
 	// ── Private ──────────────────────────────────────────────────────────
+
+	private async runOncePerSession(
+		sessionId: string,
+		work: () => Promise<void>,
+	): Promise<void> {
+		if (this.sessionsUnderConfirmation.has(sessionId)) return;
+
+		this.sessionsUnderConfirmation.add(sessionId);
+		try {
+			await work();
+		} finally {
+			this.sessionsUnderConfirmation.delete(sessionId);
+		}
+	}
+
+	private async confirmThenEnd(
+		sessionId: string,
+		client: TelegramClientService,
+		trigger: string,
+	): Promise<void> {
+		const confirmed = await this.reprobeWithRetries(sessionId, client);
+		if (confirmed === "credential_error") {
+			await this.revokeUnauthorizedSession(sessionId, trigger);
+			this.failureRuns.delete(sessionId);
+			this.lastEmittedReason.delete(sessionId);
+		} else if (confirmed === "authorized") {
+			this.failureRuns.delete(sessionId);
+			this.lastEmittedReason.delete(sessionId);
+		}
+		// transient_error and rate_limited → inconclusive; leave state for the next tick
+	}
+
+	private async handleReportedProblem(
+		sessionId: string,
+		kind: SessionProblemKind,
+		error: unknown,
+		requestName: string,
+	): Promise<void> {
+		const client = TelegramClientService.getFromPool(sessionId);
+		if (!client) return;
+
+		const trigger = SessionEndTrigger.invoke(requestName);
+		try {
+			await this.runOncePerSession(sessionId, async () => {
+				if (kind === "frozen") {
+					await TelegramClientService.invalidate(
+						sessionId,
+						SessionDisconnectReason.fromError(error, client.getClient().connected ?? false),
+						{ trigger, error },
+					);
+					return;
+				}
+				await this.confirmThenEnd(sessionId, client, trigger);
+			});
+		} catch (handlingError) {
+			console.error(
+				`[Watchdog] Ending a reported ${kind} session failed session=${TelegramUtils.hashSession(sessionId).slice(0, 12)}: ${TelegramUtils.loggableErrorMessage(handlingError)}`,
+			);
+		}
+	}
 
 	/**
 	 * Single watchdog tick.
@@ -188,11 +299,11 @@ export class TelegramSessionWatchdog {
 	 * even after the underlying connection recovered. A direct `updates.GetState`
 	 * invoke reflects the live state every time.
 	 *
-	 * Errors are split into two classes: credential errors (401 /
+	 * Errors are split into three classes: credential errors (401 /
 	 * AUTH_KEY_DUPLICATED — a definitive verdict from Telegram, the network
-	 * round-trip itself worked) and transient errors (timeouts, flood,
-	 * network) which are absorbed by the majority-failure circuit breaker
-	 * in the caller.
+	 * round-trip itself worked), rate limits (a flood wait, which is never a
+	 * failure) and transient errors (timeouts, network) which are absorbed by
+	 * the majority-failure circuit breaker in the caller.
 	 */
 	private async probeSession(
 		sessionId: string,
@@ -207,6 +318,11 @@ export class TelegramSessionWatchdog {
 			this.serverPositions.set(sessionId, state.pts);
 			return "authorized";
 		} catch (error) {
+			const floodSeconds = TelegramUtils.floodWaitSeconds(error);
+			if (floodSeconds !== null) {
+				this.rateLimitedUntil.set(sessionId, Date.now() + floodSeconds * 1000);
+				return "rate_limited";
+			}
 			this.probeErrors.set(sessionId, error);
 			return TelegramUtils.isCredentialError(error)
 				? "credential_error"
@@ -227,8 +343,9 @@ export class TelegramSessionWatchdog {
 		let outcome: ProbeOutcome = "credential_error";
 		for (let retry = 1; retry <= CREDENTIAL_MAX_RETRIES; retry++) {
 			await this.sleep(CREDENTIAL_RETRY_DELAY_MS);
+			if (this.isRateLimited(sessionId)) return "rate_limited";
 			outcome = await this.probeSession(sessionId, client);
-			if (outcome === "authorized") break;
+			if (outcome === "authorized" || outcome === "rate_limited") break;
 		}
 		return outcome;
 	}
@@ -249,14 +366,26 @@ export class TelegramSessionWatchdog {
 	 * counted before is kept), the run of a session that passed is cleared,
 	 * and no sessions are evicted.
 	 *
-	 * Individual failures are tracked as a run of failed checks; a session is
-	 * only revoked once the run has failed for {@link REVOKE_AFTER_FAILING_MS}
-	 * and holds at least {@link REVOKE_AFTER_FAILED_CHECKS} checks where it
-	 * alone (not the whole pool) fails.
+	 * Individual failures are tracked as a run of failed checks; a connected
+	 * session is only handed over to the reconnect once the run has failed for
+	 * {@link REVOKE_AFTER_FAILING_MS} and holds at least
+	 * {@link REVOKE_AFTER_FAILED_CHECKS} checks where it alone (not the whole
+	 * pool) fails. A session with a dead connection is left to the reconnect
+	 * at once, and one that is neither connected nor dead (the library is
+	 * reconnecting it) is handed over once it has been so for
+	 * {@link LIBRARY_RECONNECT_GRACE_MS}, counted from the first tick that saw
+	 * it so.
 	 */
 	private async evictLoggedOutSessions(): Promise<void> {
 		const pooledIds = TelegramClientService.getPooledSessionIds();
+		for (const sessionId of this.libraryReconnectFirstSeenAt.keys()) {
+			if (!pooledIds.includes(sessionId)) this.libraryReconnectFirstSeenAt.delete(sessionId);
+		}
 		if (pooledIds.length === 0) return;
+
+		for (const [sessionId, limitedUntil] of this.rateLimitedUntil) {
+			if (Date.now() >= limitedUntil) this.rateLimitedUntil.delete(sessionId);
+		}
 
 		const results = new Map<string, ProbeOutcome>();
 
@@ -268,37 +397,58 @@ export class TelegramSessionWatchdog {
 				const client = TelegramClientService.getFromPool(sessionId);
 				if (!client) return;
 
-				results.set(sessionId, await this.probeSession(sessionId, client));
+				if (client.isConnectionDead()) {
+					this.libraryReconnectFirstSeenAt.delete(sessionId);
+					this.failureRuns.delete(sessionId);
+					return;
+				}
+
+				if (!client.isConnected()) {
+					if (this.reconnectingSessions.has(sessionId)) {
+						this.libraryReconnectFirstSeenAt.delete(sessionId);
+						return;
+					}
+					const firstSeenAt = this.libraryReconnectFirstSeenAt.get(sessionId) ?? this.tickStartedAt;
+					this.libraryReconnectFirstSeenAt.set(sessionId, firstSeenAt);
+					if (this.tickStartedAt - firstSeenAt >= LIBRARY_RECONNECT_GRACE_MS) {
+						this.libraryReconnectFirstSeenAt.delete(sessionId);
+						await this.handOverToReconnect(sessionId, client);
+					}
+					return;
+				}
+
+				this.libraryReconnectFirstSeenAt.delete(sessionId);
+
+				if (this.isRateLimited(sessionId)) {
+					this.pauseFailureRun(sessionId);
+					return;
+				}
+
+				const outcome = await this.probeSession(sessionId, client);
+				if (outcome === "rate_limited") {
+					this.pauseFailureRun(sessionId);
+					return;
+				}
+				results.set(sessionId, outcome);
 			}),
 		);
 
 		// Credential errors are a definitive verdict from Telegram (the network
 		// round-trip itself succeeded), so they are exempt from the
 		// network-outage circuit breaker and the slow failure-run
-		// tracking below. Confirm with a short bounded retry, then revoke once
-		// Chat-X accepts the disconnect callback. Without the confirmation a
+		// tracking below. Confirm with a short bounded retry, then end the
+		// session, which tells Chat-X. Without the confirmation a
 		// mass logout would trip the breaker and loop forever.
 		for (const [sessionId, outcome] of [...results]) {
-			if (outcome !== "credential_error") {
-				this.confirmedCredentialErrors.delete(sessionId);
-				continue;
-			}
+			if (outcome !== "credential_error") continue;
 			results.delete(sessionId);
 
 			const client = TelegramClientService.getFromPool(sessionId);
 			if (!client) continue;
 
-			const confirmed = this.confirmedCredentialErrors.has(sessionId)
-				? "credential_error"
-				: await this.reprobeWithRetries(sessionId, client);
-			if (confirmed === "credential_error") {
-				const revoked = await this.revokeUnauthorizedSession(sessionId);
-				this.recordCredentialRevokeOutcome(sessionId, revoked, this.probeErrors.get(sessionId));
-			} else if (confirmed === "authorized") {
-				this.failureRuns.delete(sessionId);
-				this.lastEmittedReason.delete(sessionId);
-			}
-			// transient_error → inconclusive; leave state for the next tick
+			await this.runOncePerSession(sessionId, () =>
+				this.confirmThenEnd(sessionId, client, SessionEndTrigger.PROBE),
+			);
 		}
 
 		const total = results.size;
@@ -306,23 +456,15 @@ export class TelegramSessionWatchdog {
 			(v) => v !== "authorized",
 		).length;
 
-		if (failedCount === total && total > 1) {
+		if (this.isMostlyFailing(failedCount, total)) {
+			const allFailed = failedCount === total;
 			this.logAtMostEvery(
-				"all-sessions-failed",
+				allFailed ? "all-sessions-failed" : "most-sessions-failed",
 				REPEATED_LOG_INTERVAL_MS,
 				"warn",
-				`[Watchdog] All ${total} sessions failed authorization — likely a network issue, skipping eviction`,
-			);
-			this.pauseFailureRuns(results);
-			return;
-		}
-
-		if (total > 2 && failedCount / total > 0.5) {
-			this.logAtMostEvery(
-				"most-sessions-failed",
-				REPEATED_LOG_INTERVAL_MS,
-				"warn",
-				`[Watchdog] ${failedCount}/${total} sessions failed — likely a network issue, skipping eviction`,
+				allFailed
+					? `[Watchdog] All ${total} sessions failed authorization — likely a network issue, skipping eviction`
+					: `[Watchdog] ${failedCount}/${total} sessions failed — likely a network issue, skipping eviction`,
 			);
 			this.pauseFailureRuns(results);
 			return;
@@ -335,31 +477,14 @@ export class TelegramSessionWatchdog {
 				continue;
 			}
 
-			const failureRun = this.failureRuns.get(sessionId) ?? {
-				failingMilliseconds: 0,
-				failedChecks: 0,
-				lastCountedAt: undefined,
-			};
-			if (failureRun.lastCountedAt !== undefined) {
-				failureRun.failingMilliseconds +=
-					this.tickStartedAt - failureRun.lastCountedAt;
-			}
-			failureRun.lastCountedAt = this.tickStartedAt;
-			failureRun.failedChecks++;
-			this.failureRuns.set(sessionId, failureRun);
+			const failureRun = this.countFailedCheck(sessionId, this.tickStartedAt);
 
 			if (
 				failureRun.failingMilliseconds >= REVOKE_AFTER_FAILING_MS &&
 				failureRun.failedChecks >= REVOKE_AFTER_FAILED_CHECKS
 			) {
-				const revoked = await this.revokeUnauthorizedSession(sessionId);
-				if (revoked) {
-					this.failureRuns.delete(sessionId);
-					this.lastEmittedReason.delete(sessionId);
-					console.log(
-						`[Watchdog] Session unauthorized ${failureRun.failedChecks} consecutive times — revoked`,
-					);
-				}
+				const client = TelegramClientService.getFromPool(sessionId);
+				if (client) await this.handOverToReconnect(sessionId, client);
 			} else {
 				this.logAtMostEvery(
 					`authorization-failed:${sessionId}`,
@@ -369,6 +494,16 @@ export class TelegramSessionWatchdog {
 				);
 			}
 		}
+	}
+
+	private isRateLimited(sessionId: string): boolean {
+		const limitedUntil = this.rateLimitedUntil.get(sessionId);
+		return limitedUntil !== undefined && Date.now() < limitedUntil;
+	}
+
+	private pauseFailureRun(sessionId: string): void {
+		const failureRun = this.failureRuns.get(sessionId);
+		if (failureRun) failureRun.lastCountedAt = undefined;
 	}
 
 	private pauseFailureRuns(results: Map<string, ProbeOutcome>): void {
@@ -432,7 +567,7 @@ export class TelegramSessionWatchdog {
 					const behindInfo = await this.resolveSessionInfo(sessionId).catch(
 							(error) => {
 								console.warn(
-									`[Watchdog] Session lookup for the catch-up log line failed: ${error instanceof Error ? error.message : error}`,
+									`[Watchdog] Session lookup for the catch-up log line failed: ${TelegramUtils.loggableErrorMessage(error)}`,
 								);
 								return null;
 							},
@@ -492,74 +627,58 @@ export class TelegramSessionWatchdog {
 				"warn",
 				`[Watchdog] Session user=${info.telegram_user_id} stopped receiving updates for ${stalled.stalledForSeconds}s (local pts=${stalled.localPosition}, server pts=${stalled.serverPosition}) — disconnecting`,
 			);
-			await this.disconnectThenRevoke(
+			await TelegramClientService.invalidate(
 				stalled.sessionId,
-				info,
-				"receiving_updates_stalled",
+				SessionDisconnectReason.RECEIVING_UPDATES_STALLED,
+				{ trigger: SessionEndTrigger.STALLED },
 			);
 		}
 	}
 
-	private recordCredentialRevokeOutcome(
+	private async revokeUnauthorizedSession(
 		sessionId: string,
-		revoked: boolean,
-		telegramError: unknown,
-	): void {
-		if (revoked) {
-			this.failureRuns.delete(sessionId);
-			this.lastEmittedReason.delete(sessionId);
-			this.confirmedCredentialErrors.delete(sessionId);
-		} else {
-			this.confirmedCredentialErrors.set(sessionId, telegramError);
-		}
+		trigger: string,
+	): Promise<void> {
+		const probeError = this.probeErrors.get(sessionId);
+		const connected = TelegramClientService.getFromPool(sessionId)?.getClient().connected ?? false;
+		await TelegramClientService.invalidate(
+			sessionId,
+			SessionDisconnectReason.fromError(probeError, connected),
+			{ trigger, error: probeError },
+		);
 	}
 
-	private async revokeUnauthorizedSession(sessionId: string): Promise<boolean> {
-		const info = await this.resolveSessionInfo(sessionId);
-		if (!info) {
-			await TelegramClientService.invalidate(sessionId, "authorization_check_failed");
+	private async handOverToReconnect(
+		sessionId: string,
+		client: TelegramClientService,
+	): Promise<void> {
+		TelegramClientService.removeFromPool(sessionId, client);
+		this.handedOverSessionIds.add(sessionId);
+		this.failureRuns.delete(sessionId);
+		await this.closeClient(sessionId, client);
+	}
+
+	private async closeClient(sessionId: string, client: TelegramClientService): Promise<void> {
+		await client.destroy().catch((error) => {
+			console.error(
+				`[Watchdog] Closing the client of session=${TelegramUtils.hashSession(sessionId).slice(0, 12)} failed: ${TelegramUtils.loggableErrorMessage(error)}`,
+			);
+		});
+	}
+
+	private isReconnecting(sessionId: string): boolean {
+		if (this.reconnectingSessions.has(sessionId) || this.failedReconnects.has(sessionId)) {
 			return true;
 		}
-		return this.disconnectThenRevoke(
-			sessionId,
-			info,
-			"authorization_check_failed",
-			this.probeErrors.get(sessionId),
+		// The hand-over mark and queue entry of an ended session stay until the next
+		// revive pass; without this check the session would answer 503 until then.
+		if (TelegramClientService.hasEnded(sessionId)) return false;
+		// Handed-over sessions, and queued ones that are not pooled, have an active row but no
+		// pooled client until their reconnect starts, so a request would open a second client.
+		return (
+			this.handedOverSessionIds.has(sessionId) ||
+			this.waitingReconnects.some((session) => session.session_id === sessionId)
 		);
-	}
-
-	private async disconnectThenRevoke(
-		sessionId: string,
-		info: SessionInfo,
-		reason: SessionLifecycleReason,
-		telegramError?: unknown,
-	): Promise<boolean> {
-		const accepted = await SessionCallbackService.notify(
-			info.callback_url,
-			"telegram_session_disconnected",
-			sessionId,
-			info.telegram_user_id,
-			"disconnected",
-			reason,
-		);
-
-		if (!accepted) {
-			this.logAtMostEvery(
-				`callback-not-accepted:${sessionId}`,
-				REPEATED_LOG_INTERVAL_MS,
-				"warn",
-				`[Watchdog] Disconnect callback not accepted for user=${info.telegram_user_id} — retrying next tick`,
-			);
-			return false;
-		}
-
-		const removed = await TelegramClientService.invalidate(sessionId, reason);
-		if (removed) {
-			console.log(
-				`[Watchdog] Session id=${info.id} user=${info.telegram_user_id} removed reason=${reason} error=${telegramError instanceof Error ? telegramError.message : "none"}`,
-			);
-		}
-		return true;
 	}
 
 	private logAtMostEvery(
@@ -580,16 +699,35 @@ export class TelegramSessionWatchdog {
 	}
 
 	/**
-	 * Scenario 3: Database has an active session that is not in the pool.
+	 * Scenario 3: Database has an active session that is not connected.
 	 *
-	 * Queries the database for all active sessions belonging to this server
-	 * and re-initializes any that are missing from the pool, except a session
-	 * with an already confirmed credential error, which only gets its
-	 * disconnect callback sent again until Chat-X accepts it.
+	 * Queries the database for the active and disconnecting sessions belonging
+	 * to this server. Active ones that are missing from the pool or pooled with
+	 * a dead connection are queued for a reconnect, the one that waited longest
+	 * first, at most {@link MAX_CONCURRENT_RECONNECTS} at a time, not sooner
+	 * than {@link RECONNECT_RETRY_INTERVAL_MS} after their last attempt started
+	 * and without the tick waiting for them. A session marked as reconnecting
+	 * that is connected again is reported to Chat-X until Chat-X accepts; a
+	 * disconnecting one only gets its end callback sent again until Chat-X
+	 * accepts.
 	 */
 	private async reviveDeadSessions(): Promise<void> {
 		const serverName = process.env.SERVER_NAME ?? "";
-		if (!serverName) return;
+		if (!serverName) {
+			this.handedOverSessionIds.clear();
+			return;
+		}
+
+		for (const { rowId, startedAt } of this.reconnectingSessions.values()) {
+			if (Date.now() - startedAt >= SLOW_RECONNECT_MS) {
+				this.logAtMostEvery(
+					`slow-reconnect-${rowId}`,
+					REPEATED_LOG_INTERVAL_MS,
+					"warn",
+					`[Watchdog] Session id=${rowId} has been reconnecting for more than ${SLOW_RECONNECT_MS / 1000}s`,
+				);
+			}
+		}
 
 		let activeSessions: TelegramSessionRecord[];
 
@@ -602,11 +740,16 @@ export class TelegramSessionWatchdog {
 							session_id: telegramSessions.session_id,
 							telegram_user_id: telegramSessions.telegram_user_id,
 							callback_url: telegramSessions.callback_url,
+							status: telegramSessions.status,
+							disconnect_reason: telegramSessions.disconnect_reason,
 						})
 						.from(telegramSessions)
 						.where(
 							and(
-								eq(telegramSessions.status, SessionStatus.ACTIVE),
+								inArray(telegramSessions.status, [
+									SessionStatus.ACTIVE,
+									SessionStatus.DISCONNECTING,
+								]),
 								eq(telegramSessions.server_name, serverName),
 							),
 						),
@@ -616,111 +759,384 @@ export class TelegramSessionWatchdog {
 			return;
 		}
 
-		for (const session of activeSessions) {
-			if (TelegramClientService.isPooled(session.session_id)) continue;
+		const activeRows = activeSessions.filter(
+			(session) => session.status === SessionStatus.ACTIVE,
+		);
+		this.activeSessionCount = activeRows.length;
+		const activeSessionIds = new Set(activeRows.map((session) => session.session_id));
+		for (const sessionId of [...this.failedReconnects.keys()]) {
+			if (!activeSessionIds.has(sessionId)) this.forgetReconnectFailures(sessionId);
+		}
+		for (const sessionId of this.lastReconnectStartedAt.keys()) {
+			if (!activeSessionIds.has(sessionId)) this.lastReconnectStartedAt.delete(sessionId);
+		}
 
-			if (this.confirmedCredentialErrors.has(session.session_id)) {
-				const confirmedError = this.confirmedCredentialErrors.get(session.session_id);
-				const revoked = await this.disconnectThenRevoke(
-					session.session_id,
-					session,
-					"authorization_check_failed",
-					confirmedError,
-				);
-				this.recordCredentialRevokeOutcome(session.session_id, revoked, confirmedError);
+		const pooledSessionIds = new Set(TelegramClientService.getPooledSessionIds());
+		const notConnected: TelegramSessionRecord[] = [];
+		const connectedAgain: TelegramSessionRecord[] = [];
+		const dueForReconnect: TelegramSessionRecord[] = [];
+		for (const session of activeRows) {
+			const pooledClient = pooledSessionIds.has(session.session_id)
+				? TelegramClientService.getFromPool(session.session_id)
+				: undefined;
+			if (pooledClient?.isConnected()) {
+				if (
+					session.disconnect_reason &&
+					session.callback_url &&
+					!this.reconnectingSessions.has(session.session_id)
+				) {
+					connectedAgain.push(session);
+				}
 				continue;
 			}
 
+			notConnected.push(session);
+			const lastStartedAt = this.lastReconnectStartedAt.get(session.session_id);
+			if (
+				(!pooledClient || pooledClient.isConnectionDead()) &&
+				!this.reconnectingSessions.has(session.session_id) &&
+				!this.isRateLimited(session.session_id) &&
+				(lastStartedAt === undefined || this.tickStartedAt - lastStartedAt >= RECONNECT_RETRY_INTERVAL_MS)
+			) {
+				dueForReconnect.push(session);
+			}
+		}
+
+		const previouslyDisconnectedSessionIds = this.disconnectedSessionIds;
+		this.disconnectedSessionIds = new Set(notConnected.map((session) => session.session_id));
+		for (const sessionId of this.handedOverSessionIds) {
+			if (!this.disconnectedSessionIds.has(sessionId)) this.handedOverSessionIds.delete(sessionId);
+		}
+
+		this.waitingReconnects = dueForReconnect.sort(
+			(first, second) =>
+				(this.lastReconnectStartedAt.get(first.session_id) ?? 0) -
+				(this.lastReconnectStartedAt.get(second.session_id) ?? 0),
+		);
+		this.startWaitingReconnects();
+
+		const notices = [
+			...activeSessions
+				.filter((session) => session.status === SessionStatus.DISCONNECTING)
+				.map((session) => ({
+					kind: "end notice",
+					session,
+					sent: TelegramClientService.notifySessionEnded(
+						session.session_id,
+						session.callback_url,
+						session.telegram_user_id,
+						session.disconnect_reason as string,
+					),
+				})),
+			...connectedAgain.map((session) => ({
+				kind: "reconnected notice",
+				session,
+				sent: this.notifyReconnected(session),
+			})),
+			...notConnected
+				.filter(
+					(session) =>
+						previouslyDisconnectedSessionIds.has(session.session_id) &&
+						!this.reconnectingSessions.has(session.session_id),
+				)
+				.map((session) => ({
+					kind: "reconnecting notice",
+					session,
+					sent: this.notifyReconnectFailed(session, SessionDisconnectReason.RECONNECT_FAILED),
+				})),
+		];
+		const outcomes = await Promise.allSettled(notices.map((notice) => notice.sent));
+		outcomes.forEach((outcome, index) => {
+			if (outcome.status === "rejected") {
+				console.error(
+					`[Watchdog] Sending the ${notices[index].kind} failed for session id=${notices[index].session.id}: ${TelegramUtils.loggableErrorMessage(outcome.reason)}`,
+				);
+			}
+		});
+	}
+
+	private startWaitingReconnects(): void {
+		while (
+			this.reconnectingSessions.size < MAX_CONCURRENT_RECONNECTS &&
+			this.waitingReconnects.length > 0
+		) {
+			const session = this.waitingReconnects.shift()!;
+
+			this.reconnectSession(session)
+				.catch((error) => {
+					console.error(
+						`[Watchdog] Reconnect of session id=${session.id} crashed: ${TelegramUtils.loggableErrorMessage(error)}`,
+					);
+				})
+				.finally(() => {
+					this.startWaitingReconnects();
+				});
+		}
+	}
+
+	private async reconnectSession(session: TelegramSessionRecord): Promise<void> {
+		const sessionId = session.session_id;
+		this.reconnectingSessions.set(sessionId, { rowId: session.id, startedAt: Date.now() });
+		this.lastReconnectStartedAt.set(sessionId, this.tickStartedAt);
+
+		try {
 			console.log(
-				`[Watchdog] Session id=${session.id} is active in DB but not pooled — Reconnecting`,
+				`[Watchdog] Session id=${session.id} is active in DB but not connected — Reconnecting`,
 			);
 
-			if (
-				session.callback_url &&
-				this.lastEmittedReason.get(session.session_id) !== "reconnecting"
-			) {
+			if (session.callback_url && !this.lastEmittedReason.has(sessionId)) {
 				await SessionCallbackService.notify(
 					session.callback_url,
 					"telegram_session_disconnected",
-					session.session_id,
+					sessionId,
 					session.telegram_user_id,
 					"reconnecting",
-					"reconnecting",
+					SessionDisconnectReason.RECONNECTING,
 				);
-				this.lastEmittedReason.set(session.session_id, "reconnecting");
+				this.lastEmittedReason.set(sessionId, SessionDisconnectReason.RECONNECTING);
 			}
 
+			const pooledClient = TelegramClientService.getFromPool(sessionId);
+			let connected = false;
 			try {
-				const client = await this.initializeWithCredentialRetry(
-					session.session_id,
-				);
-				TelegramClientService.addToPool(
-					session.session_id,
-					client,
-					session.telegram_user_id,
-				);
-				this.lastEmittedReason.delete(session.session_id);
+				const client = pooledClient ?? TelegramClientService.create(sessionId);
+				try {
+					await this.connectWithCredentialRetry(client);
+				} catch (connectError) {
+					if (!pooledClient) {
+						await this.closeClient(sessionId, client);
+					} else if (
+						connectError instanceof Error &&
+						connectError.message === RECONNECT_TIMEOUT_MESSAGE
+					) {
+						await this.handOverToReconnect(sessionId, client);
+					}
+					throw connectError;
+				}
+				if (await this.stopWhenEndedWhileReconnecting(session, client, pooledClient)) return;
+				connected = true;
+
+				let probeOutcome = await this.probeSession(sessionId, client);
+				if (probeOutcome === "credential_error") {
+					probeOutcome = await this.reprobeWithRetries(sessionId, client);
+				}
+				if (probeOutcome === "credential_error" || probeOutcome === "transient_error") {
+					const probeError = this.probeErrors.get(sessionId);
+					await this.handOverToReconnect(sessionId, client);
+					throw probeError;
+				}
+
+				if (await this.stopWhenEndedWhileReconnecting(session, client, pooledClient)) return;
+
+				if (!pooledClient) {
+					TelegramClientService.addToPool(sessionId, client, session.telegram_user_id);
+				}
+				this.lastEmittedReason.delete(sessionId);
+				this.lastReconnectStartedAt.delete(sessionId);
+				this.forgetReconnectFailures(sessionId);
 				console.log(
 					`[Watchdog] Session id=${session.id} reconnect successfully`,
 				);
 			} catch (error) {
 				console.error(
-					`[Watchdog] Failed to reconnect session id=${session.id}:`,
-					error,
+					`[Watchdog] Failed to reconnect session id=${session.id}: ${TelegramUtils.loggableErrorMessage(error)}`,
 				);
 
-				// Credential errors survived the bounded retries above — the
-				// session is dead for good. Tell Chat-X it is disconnected, and
-				// only once that callback is accepted remove the session (the
-				// ACTIVE database row, so the revive loop stops picking it up).
-				// Otherwise keep it and try again next tick.
+				// A credential error, from the connect after its bounded retries or
+				// from the probe, means the session is dead for good. End it: its
+				// row leaves ACTIVE first, so the revive loop stops picking it up,
+				// and Chat-X is told.
 				if (TelegramUtils.isCredentialError(error)) {
-					const revoked = await this.disconnectThenRevoke(
-						session.session_id,
-						session,
-						"authorization_check_failed",
-						error,
+					await TelegramClientService.invalidate(
+						sessionId,
+						SessionDisconnectReason.fromError(error, connected),
+						{ trigger: SessionEndTrigger.RECONNECT, error },
 					);
-					this.recordCredentialRevokeOutcome(session.session_id, revoked, error);
-					continue;
+					this.lastEmittedReason.delete(sessionId);
+					this.forgetReconnectFailures(sessionId);
+					return;
 				}
 
-				if (
-					session.callback_url &&
-					this.lastEmittedReason.get(session.session_id) !==
-						"reconnect_failed"
+				const reason = SessionDisconnectReason.fromError(error, connected);
+				const failedReconnect = this.failedReconnects.get(sessionId) ?? {
+					failedAttempts: 0,
+					firstFailedAt: Date.now(),
+				};
+				this.failedReconnects.set(sessionId, failedReconnect);
+				const floodSeconds = TelegramUtils.floodWaitSeconds(error);
+				if (floodSeconds !== null) {
+					this.rateLimitedUntil.set(sessionId, Date.now() + floodSeconds * 1000);
+				} else if (
+					await this.endWhenReconnectKeepsFailing(session, error, reason, failedReconnect)
 				) {
-					await SessionCallbackService.notify(
-						session.callback_url,
-						"telegram_session_disconnected",
-						session.session_id,
-						session.telegram_user_id,
-						"disconnected",
-						"reconnect_failed",
-					);
-					this.lastEmittedReason.set(
-						session.session_id,
-						"reconnect_failed",
-					);
+					return;
 				}
+
+				await this.notifyReconnectFailed(session, reason);
 			}
+		} finally {
+			this.reconnectingSessions.delete(sessionId);
+			this.handedOverSessionIds.delete(sessionId);
 		}
+	}
+
+	private async stopWhenEndedWhileReconnecting(
+		session: TelegramSessionRecord,
+		client: TelegramClientService,
+		pooledClient: TelegramClientService | undefined,
+	): Promise<boolean> {
+		if (!TelegramClientService.hasEnded(session.session_id)) return false;
+
+		console.log(`[Watchdog] Session id=${session.id} ended while reconnecting`);
+		if (!pooledClient) await this.closeClient(session.session_id, client);
+		return true;
+	}
+
+	private async notifyReconnectFailed(
+		session: TelegramSessionRecord,
+		reason: string,
+	): Promise<void> {
+		if (
+			!session.callback_url ||
+			this.lastEmittedReason.get(session.session_id) === SessionDisconnectReason.RECONNECT_FAILED
+		) {
+			return;
+		}
+
+		if (!session.disconnect_reason) {
+			await DatabaseClient.getInstance().execute((db) =>
+				db
+					.update(telegramSessions)
+					.set({ disconnect_reason: reason })
+					.where(
+						and(
+							eq(telegramSessions.session_id, session.session_id),
+							eq(telegramSessions.server_name, process.env.SERVER_NAME ?? ""),
+							eq(telegramSessions.status, SessionStatus.ACTIVE),
+							isNull(telegramSessions.disconnect_reason),
+						),
+					),
+			);
+		}
+
+		const accepted = await SessionCallbackService.notify(
+			session.callback_url,
+			"telegram_session_disconnected",
+			session.session_id,
+			session.telegram_user_id,
+			"disconnected",
+			SessionDisconnectReason.RECONNECT_FAILED,
+		);
+		if (accepted) {
+			this.lastEmittedReason.set(session.session_id, SessionDisconnectReason.RECONNECT_FAILED);
+		}
+	}
+
+	private async notifyReconnected(session: TelegramSessionRecord): Promise<void> {
+		const accepted = await SessionCallbackService.notify(
+			session.callback_url,
+			"telegram_session_reconnected",
+			session.session_id,
+			session.telegram_user_id,
+			"reconnected",
+			SessionDisconnectReason.RECONNECTED,
+		);
+		if (!accepted) return;
+
+		await DatabaseClient.getInstance().execute((db) =>
+			db
+				.update(telegramSessions)
+				.set({ disconnect_reason: null })
+				.where(
+					and(
+						eq(telegramSessions.session_id, session.session_id),
+						eq(telegramSessions.server_name, process.env.SERVER_NAME ?? ""),
+						eq(telegramSessions.status, SessionStatus.ACTIVE),
+					),
+				),
+		);
+		this.lastEmittedReason.delete(session.session_id);
+	}
+
+	private isMostlyFailing(failedCount: number, total: number): boolean {
+		return (failedCount === total && total > 1) || (total > 2 && failedCount / total > 0.5);
+	}
+
+	private countFailedCheck(sessionId: string, countedAt: number) {
+		const failureRun = this.failureRuns.get(sessionId) ?? {
+			failingMilliseconds: 0,
+			failedChecks: 0,
+			lastCountedAt: undefined,
+			firstFailedAt: countedAt,
+		};
+		if (failureRun.lastCountedAt !== undefined) {
+			failureRun.failingMilliseconds += countedAt - failureRun.lastCountedAt;
+		}
+		failureRun.lastCountedAt = countedAt;
+		failureRun.failedChecks++;
+		this.failureRuns.set(sessionId, failureRun);
+		return failureRun;
+	}
+
+	private forgetReconnectFailures(sessionId: string): void {
+		this.failedReconnects.delete(sessionId);
+		this.failureRuns.delete(sessionId);
+	}
+
+	private async endWhenReconnectKeepsFailing(
+		session: TelegramSessionRecord,
+		error: unknown,
+		reason: string,
+		failedReconnect: { failedAttempts: number; firstFailedAt: number },
+	): Promise<boolean> {
+		if (this.isMostlyFailing(this.disconnectedSessionIds.size, this.activeSessionCount)) {
+			this.logAtMostEvery(
+				"most-reconnects-failed",
+				REPEATED_LOG_INTERVAL_MS,
+				"warn",
+				`[Watchdog] ${this.disconnectedSessionIds.size}/${this.activeSessionCount} sessions failed to reconnect — likely a network issue, skipping eviction`,
+			);
+			return false;
+		}
+
+		failedReconnect.failedAttempts++;
+
+		if (failedReconnect.failedAttempts < REVOKE_AFTER_FAILED_RECONNECTS) {
+			return false;
+		}
+
+		await TelegramClientService.invalidate(
+			session.session_id,
+			reason,
+			{
+				trigger: SessionEndTrigger.RECONNECT,
+				failingSince: new Date(failedReconnect.firstFailedAt).toISOString(),
+				error,
+			},
+		);
+		this.lastEmittedReason.delete(session.session_id);
+		this.forgetReconnectFailures(session.session_id);
+		return true;
 	}
 
 	/**
 	 * Connects a session, retrying credential errors up to
 	 * {@link CREDENTIAL_MAX_RETRIES} times at {@link CREDENTIAL_RETRY_DELAY_MS}
-	 * intervals. Non-credential errors (network, timeouts) are thrown
-	 * immediately — the regular per-tick revive cadence already retries those.
-	 * If the retries are exhausted the last credential error is thrown, which
-	 * the caller treats as terminal.
+	 * intervals. Every connect of the given client is limited to
+	 * {@link RECONNECT_ATTEMPT_DEADLINE_MS}. Non-credential errors (network,
+	 * timeouts) are thrown immediately — the caller counts them as one failed
+	 * reconnect attempt. If the retries are exhausted the last credential error
+	 * is thrown, which the caller treats as terminal.
 	 */
-	private async initializeWithCredentialRetry(
-		sessionId: string,
-	): Promise<TelegramClientService> {
+	private async connectWithCredentialRetry(client: TelegramClientService): Promise<void> {
 		for (let attempt = 0; ; attempt++) {
 			try {
-				return await TelegramClientService.initialize(sessionId);
+				await TelegramUtils.withTimeout(
+					client.connect(),
+					RECONNECT_ATTEMPT_DEADLINE_MS,
+					RECONNECT_TIMEOUT_MESSAGE,
+				);
+				return;
 			} catch (error) {
 				if (
 					!TelegramUtils.isCredentialError(error) ||
@@ -754,6 +1170,7 @@ export class TelegramSessionWatchdog {
 							telegramSessions.server_name,
 							process.env.SERVER_NAME ?? "",
 						),
+						eq(telegramSessions.status, SessionStatus.ACTIVE),
 					),
 				)
 				.limit(1),

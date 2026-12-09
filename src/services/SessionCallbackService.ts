@@ -9,27 +9,21 @@ const CALLBACK_TIMEOUT_MS = parseInt(
 
 export type SessionLifecycleEvent =
 	| "telegram_session_removed"
-	| "telegram_session_disconnected";
+	| "telegram_session_disconnected"
+	| "telegram_session_reconnected";
 
 export type SessionLifecycleStatus =
 	| "removed"
 	| "disconnected"
-	| "reconnecting";
-
-export type SessionLifecycleReason =
-	| "logout"
-	| "unauthorized"
-	| "authorization_check_failed"
 	| "reconnecting"
-	| "reconnect_failed"
-	| "receiving_updates_stalled";
+	| "reconnected";
 
 interface SessionLifecyclePayload {
 	event: SessionLifecycleEvent;
 	sessionId: string;
 	telegramUserId: string;
 	status: SessionLifecycleStatus;
-	reason: SessionLifecycleReason;
+	reason: string;
 	serverName: string;
 	timestamp: string;
 }
@@ -43,7 +37,7 @@ export class SessionCallbackService {
 		sessionId: string,
 		telegramUserId: string,
 		status: SessionLifecycleStatus,
-		reason: SessionLifecycleReason,
+		reason: string,
 	): Promise<boolean> {
 		const payload: SessionLifecyclePayload = {
 			event,

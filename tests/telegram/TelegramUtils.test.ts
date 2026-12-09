@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createHash } from "node:crypto";
 import bigInt from "big-integer";
-import { Api, TelegramClient } from "teleproto";
+import { Api, errors, TelegramClient } from "teleproto";
 import { TelegramUtils } from "../../src/telegram/TelegramUtils";
 
 function makeClient(): TelegramClient {
@@ -144,4 +145,144 @@ describe("TelegramUtils.pickPhotoSize", () => {
 			jpeg: bytes,
 		});
 	});
+});
+
+describe("TelegramUtils.hashSession", () => {
+	it("returns the sha256 hex digest of the session string", () => {
+		const sessionId = "some-session-string";
+
+		expect(TelegramUtils.hashSession(sessionId)).toBe(
+			createHash("sha256").update(sessionId, "utf8").digest("hex"),
+		);
+	});
+});
+
+describe("TelegramUtils.loggableErrorMessage", () => {
+	it("returns the message of the cause when the error has one, so a database error never shows its parameters", () => {
+		const error = new Error("Failed query: ... params: secret-session-string", {
+			cause: new Error("connect ECONNREFUSED 10.0.0.1:5432"),
+		});
+
+		expect(TelegramUtils.loggableErrorMessage(error)).toBe("connect ECONNREFUSED 10.0.0.1:5432");
+	});
+
+	it("returns the own message of an error without a cause, such as a Telegram error", () => {
+		const error = Object.assign(new Error("RPCError 401: SESSION_REVOKED"), { errorMessage: "SESSION_REVOKED" });
+
+		expect(TelegramUtils.loggableErrorMessage(error)).toBe("RPCError 401: SESSION_REVOKED");
+	});
+
+	it.each([undefined, null, "text", 42, { message: "not an Error" }])(
+		"returns a fixed text for %j that is not an Error",
+		(input) => {
+			expect(TelegramUtils.loggableErrorMessage(input)).toBe("unknown error");
+		},
+	);
+});
+
+describe("TelegramUtils.telegramErrorCode", () => {
+	it("returns the Telegram code of an error that carries one", () => {
+		const error = Object.assign(new Error("RPCError 401: SESSION_REVOKED"), {
+			errorMessage: "SESSION_REVOKED",
+		});
+
+		expect(TelegramUtils.telegramErrorCode(error)).toBe("SESSION_REVOKED");
+	});
+
+	it("accepts digits and underscores after the first capital letter", () => {
+		const error = Object.assign(new Error("flood"), { errorMessage: "FLOOD_WAIT_200" });
+
+		expect(TelegramUtils.telegramErrorCode(error)).toBe("FLOOD_WAIT_200");
+	});
+
+	it.each(["session_revoked", "Session revoked", "1_STARTS_WITH_DIGIT", "", "WITH SPACE"])(
+		"returns null for the errorMessage %j that is not a Telegram code",
+		(errorMessage) => {
+			expect(TelegramUtils.telegramErrorCode(Object.assign(new Error("x"), { errorMessage }))).toBeNull();
+		},
+	);
+
+	it("returns null for an errorMessage that is not a string", () => {
+		expect(TelegramUtils.telegramErrorCode(Object.assign(new Error("x"), { errorMessage: 401 }))).toBeNull();
+	});
+
+	it("returns null for an error with no errorMessage", () => {
+		expect(TelegramUtils.telegramErrorCode(new Error("plain"))).toBeNull();
+	});
+
+	it.each([undefined, null, "SESSION_REVOKED", 42, { errorMessage: "SESSION_REVOKED" }])(
+		"returns null for the input %j that is not an Error",
+		(input) => {
+			expect(TelegramUtils.telegramErrorCode(input)).toBeNull();
+		},
+	);
+});
+
+describe("TelegramUtils.classifySessionError", () => {
+	function telegramError(errorMessage: string, code: number): Error {
+		return Object.assign(new Error(`RPCError ${code}: ${errorMessage}`), { errorMessage, code });
+	}
+
+	it.each([
+		["SESSION_REVOKED", 401],
+		["AUTH_KEY_UNREGISTERED", 401],
+		["USER_DEACTIVATED_BAN", 401],
+		["AUTH_KEY_DUPLICATED", 406],
+	])("classifies %s (status %i) as logged_out", (errorMessage, code) => {
+		expect(TelegramUtils.classifySessionError(telegramError(errorMessage, code))).toBe("logged_out");
+	});
+
+	it("classifies a 401 that carries no Telegram code as logged_out", () => {
+		expect(TelegramUtils.classifySessionError(Object.assign(new Error("Unauthorized"), { code: 401 }))).toBe(
+			"logged_out",
+		);
+	});
+
+	it("classifies FROZEN_METHOD_INVALID as frozen", () => {
+		expect(TelegramUtils.classifySessionError(telegramError("FROZEN_METHOD_INVALID", 420))).toBe("frozen");
+	});
+
+	it.each([
+		["PEER_ID_INVALID", 400],
+		["CHAT_WRITE_FORBIDDEN", 403],
+		["FLOOD_WAIT_200", 420],
+		["RPC_CALL_FAIL", 500],
+	])("classifies %s (status %i) as neither", (errorMessage, code) => {
+		expect(TelegramUtils.classifySessionError(telegramError(errorMessage, code))).toBeNull();
+	});
+
+	it.each([new Error("plain"), "SESSION_REVOKED", undefined, null, { code: 401 }])(
+		"returns null for %j that is not a Telegram error",
+		(input) => {
+			expect(TelegramUtils.classifySessionError(input)).toBeNull();
+		},
+	);
+});
+
+describe("TelegramUtils.floodWaitSeconds", () => {
+	it("returns the seconds of a FloodWaitError", () => {
+		const error = new errors.FloodWaitError({ request: new Api.updates.GetState(), capture: 200 });
+
+		expect(TelegramUtils.floodWaitSeconds(error)).toBe(200);
+	});
+
+	it("returns null for a 420 error that is not a FloodWaitError", () => {
+		const error = Object.assign(new Error("RPCError 420: FLOOD_WAIT_200"), {
+			errorMessage: "FLOOD_WAIT_200",
+			code: 420,
+		});
+
+		expect(TelegramUtils.floodWaitSeconds(error)).toBeNull();
+	});
+
+	it("returns null for a plain Error", () => {
+		expect(TelegramUtils.floodWaitSeconds(new Error("plain"))).toBeNull();
+	});
+
+	it.each([undefined, null, "FLOOD_WAIT_200", 200, { seconds: 200 }])(
+		"returns null for %j that is not an Error",
+		(input) => {
+			expect(TelegramUtils.floodWaitSeconds(input)).toBeNull();
+		},
+	);
 });

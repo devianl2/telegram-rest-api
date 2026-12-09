@@ -2,7 +2,6 @@ import { Api, TelegramClient } from "teleproto";
 import { Raw } from "teleproto/events";
 import { UpdateConnectionState } from "teleproto/network";
 import bigInt from "big-integer";
-import { createHash } from "node:crypto";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
@@ -10,7 +9,7 @@ import { eq, and } from "drizzle-orm";
 import { DatabaseClient } from "../database/DatabaseClient";
 import { DeliveryDispatcher } from "../services/DeliveryDispatcher";
 import { S3UploadService } from "../services/S3UploadService";
-import { TelegramUtils } from "./TelegramUtils";
+import { TelegramUtils, type SessionProblemKind } from "./TelegramUtils";
 import { telegramSessions, messages } from "../database/schema";
 
 const INIT_DELAY_MS = 5000;
@@ -127,11 +126,16 @@ export class EventHandler {
 		client: TelegramClient,
 		telegramUserId: string,
 		sessionId: string,
+		private readonly reportSessionProblem: (
+			kind: SessionProblemKind,
+			error: unknown,
+			requestName: string,
+		) => void,
 	) {
 		this.client = client;
 		this.telegramUserId = telegramUserId;
 		this.sessionId = sessionId;
-		this.sessionHash = createHash("sha256").update(sessionId, "utf8").digest("hex");
+		this.sessionHash = TelegramUtils.hashSession(sessionId);
 	}
 
 	async start(): Promise<void> {
@@ -238,11 +242,37 @@ export class EventHandler {
 		}
 	}
 
+	private reportInvokeError(request: Api.AnyRequest, error: unknown): void {
+		const floodSeconds = TelegramUtils.floodWaitSeconds(error);
+		if (floodSeconds !== null) {
+			console.warn(
+				`[EventHandler] Rate limited user=${this.telegramUserId} request=${request.className} seconds=${floodSeconds}`,
+			);
+			return;
+		}
+
+		if (request instanceof Api.updates.GetState) return;
+
+		const kind = TelegramUtils.classifySessionError(error);
+		if (!kind) return;
+
+		try {
+			this.reportSessionProblem(kind, error, request.className);
+		} catch (reportError) {
+			console.warn(
+				`[EventHandler] Reporting a session problem failed for user ${this.telegramUserId}: ${reportError instanceof Error ? reportError.message : reportError}`,
+			);
+		}
+	}
+
 	private limitCatchUpDuration(): void {
 		const originalInvoke = this.client.invoke;
 		this.originalInvoke = originalInvoke;
 		this.client.invoke = ((request: Api.AnyRequest, dcId?: number) => {
 			const reply = originalInvoke.call(this.client, request, dcId);
+			if (dcId === undefined) {
+				reply.catch((error: unknown) => this.reportInvokeError(request, error));
+			}
 			if (
 				!(
 					request instanceof Api.updates.GetDifference ||

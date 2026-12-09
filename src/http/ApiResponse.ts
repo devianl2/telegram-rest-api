@@ -1,5 +1,6 @@
 import { FastifyReply } from 'fastify';
 import { ApiResponseBody } from './interface/ApiResponseBody';
+import { TelegramUtils } from '../telegram/TelegramUtils';
 
 export abstract class ApiResponse {
   abstract readonly statusCode: number;
@@ -54,14 +55,10 @@ export class ErrorResponse extends ApiResponse {
   }
 
   private static withTelegramErrorCode(message: string, error: unknown): string {
-    if (!(error instanceof Error) || !('errorMessage' in error)) return message;
+    const errorCode = TelegramUtils.telegramErrorCode(error);
+    if (!errorCode) return message;
 
-    const errorMessage = (error as Error & { errorMessage: unknown }).errorMessage;
-    if (typeof errorMessage !== 'string' || !/^[A-Z][A-Z0-9_]*$/.test(errorMessage)) {
-      return message;
-    }
-
-    return message.includes(errorMessage) ? message : `${message} [${errorMessage}]`;
+    return message.includes(errorCode) ? message : `${message} [${errorCode}]`;
   }
 
   toJSON(): ApiResponseBody {
