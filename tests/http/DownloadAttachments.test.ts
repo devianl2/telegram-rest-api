@@ -15,6 +15,7 @@ const SESSION = "distinctive-session-string-7c1e";
 const B64_SESSION = "1BVtsOKs+9fQ/z7Lk2==";
 const B64_FORMS = [B64_SESSION, encodeURIComponent(B64_SESSION), encodeURIComponent(B64_SESSION).replace(/%2F/g, "/")];
 const URL_ON_S3 = "https://cdn.example.com/telegram-media/456/77_doc_77.pdf";
+const ACCESS_HASH = "7340128855512903347";
 
 type DownloadOptions = {
 	signal: AbortSignal;
@@ -84,7 +85,7 @@ function fakeTelegram(downloadFile: DownloadFn, balances = new Map<string, unkno
 	const clientService = { getClient: () => tc, destroy: vi.fn() } as unknown as TelegramClientService;
 	vi.spyOn(TelegramClientService, "isPooled").mockReturnValue(true);
 	vi.spyOn(TelegramClientService, "initialize").mockResolvedValue(clientService);
-	return { download, invoke, balances };
+	return { download, invoke, balances, tc };
 }
 
 /** Hangs until aborted, then resolves with partial bytes the way teleproto does. */
@@ -422,6 +423,136 @@ describe("download attachment routes", () => {
 			});
 
 			expect(response.statusCode).toBe(400);
+		});
+	});
+
+	describe("channel access hash on the download routes", () => {
+		const channelInvalid = () =>
+			Object.assign(new Error("400: CHANNEL_INVALID"), { code: 400, errorMessage: "CHANNEL_INVALID" });
+
+		/** A session whose entity cache and dialog list both lack the channel. */
+		function uncachedChannel() {
+			const fake = fakeTelegram(async () => Buffer.from("pdf"));
+			fake.tc.getInputEntity.mockRejectedValue(new Error("Could not find the input entity"));
+			fake.tc.getDialogs.mockResolvedValue([]);
+			return fake;
+		}
+
+		const channelsOf = (invoke: ReturnType<typeof vi.fn>) =>
+			invoke.mock.calls.map(([request]) => (request as { channel?: unknown }).channel);
+
+		it.each(["-100123", "123"])(
+			"fetches the message through the supplied hash when the cache lacks channel %s",
+			async (channel) => {
+				const { tc, invoke } = uncachedChannel();
+
+				const response = await start({ peer: channel, channel, accessHash: ACCESS_HASH });
+
+				expect(response.json().data).toMatchObject({ status: "done" });
+				expect(channelsOf(invoke)).toEqual([
+					new Api.InputChannel({ channelId: bigInt(123), accessHash: bigInt(ACCESS_HASH) }),
+				]);
+				expect(tc.getInputEntity).not.toHaveBeenCalled();
+				expect(tc.getDialogs).not.toHaveBeenCalled();
+			},
+		);
+
+		it("fetches through the supplied hash on the sync route too", async () => {
+			const { tc } = uncachedChannel();
+
+			const response = await app.inject({
+				method: "POST",
+				url: "/messages/DownloadAttachments",
+				payload: {
+					sessionId: SESSION,
+					peer: "-100123",
+					channel: "-100123",
+					messageIds: [77],
+					accessHash: ACCESS_HASH,
+				},
+			});
+
+			expect(response.statusCode).toBe(200);
+			expect(response.json().data).toHaveLength(1);
+			expect(tc.getInputEntity).not.toHaveBeenCalled();
+		});
+
+		it("resolves the channel from the cache as before without a hash", async () => {
+			const { tc, invoke } = fakeTelegram(async () => Buffer.from("pdf"));
+
+			const response = await start({ peer: "-100123", channel: "-100123" });
+
+			expect(response.json().data).toMatchObject({ status: "done" });
+			expect(tc.getInputEntity.mock.calls).toEqual([["-100123"], ["-100123"]]);
+			expect(channelsOf(invoke)).toEqual([new Api.InputPeerSelf()]);
+		});
+
+		it.each(["", "abc", "1e5", "12.5", "99999999999999999999"])(
+			"ignores the unusable hash %j and resolves the channel as before",
+			async (accessHash) => {
+				const { tc, invoke } = fakeTelegram(async () => Buffer.from("pdf"));
+
+				const response = await start({ peer: "-100123", channel: "-100123", accessHash });
+
+				expect(response.json().data).toMatchObject({ status: "done" });
+				expect(tc.getInputEntity).toHaveBeenCalledWith("-100123");
+				expect(channelsOf(invoke)).toEqual([new Api.InputPeerSelf()]);
+			},
+		);
+
+		it("falls back to the cache once when Telegram rejects the hash, without logging it", async () => {
+			const { tc, invoke } = fakeTelegram(async () => Buffer.from("pdf"));
+			invoke.mockRejectedValueOnce(channelInvalid());
+
+			const response = await start({ peer: "-100123", channel: "-100123", accessHash: ACCESS_HASH });
+
+			expect(response.json().data).toMatchObject({ status: "done" });
+			expect(channelsOf(invoke)).toEqual([
+				new Api.InputChannel({ channelId: bigInt(123), accessHash: bigInt(ACCESS_HASH) }),
+				new Api.InputPeerSelf(),
+			]);
+			expect(tc.getInputEntity).toHaveBeenCalledWith("-100123");
+			for (const log of logs) {
+				expect(inspect(log.mock.calls, { depth: 5 })).not.toContain(ACCESS_HASH);
+			}
+		});
+
+		it("fails after one fallback when the cache path is rejected too", async () => {
+			const { invoke } = fakeTelegram(async () => Buffer.from("pdf"));
+			invoke.mockRejectedValue(channelInvalid());
+
+			const response = await start({ peer: "-100123", channel: "-100123", accessHash: ACCESS_HASH });
+
+			expect(response.json().data).toMatchObject({ status: "failed", error: { code: 400 } });
+			expect(invoke).toHaveBeenCalledTimes(2);
+		});
+
+		it("does not fall back on an error that says nothing about the hash", async () => {
+			const { tc, invoke } = fakeTelegram(async () => Buffer.from("pdf"));
+			invoke.mockRejectedValue(
+				Object.assign(new Error("400: MSG_ID_INVALID"), { code: 400, errorMessage: "MSG_ID_INVALID" }),
+			);
+
+			const response = await start({ peer: "-100123", channel: "-100123", accessHash: ACCESS_HASH });
+
+			expect(response.json().data).toMatchObject({ status: "failed" });
+			expect(invoke).toHaveBeenCalledTimes(1);
+			expect(tc.getInputEntity).not.toHaveBeenCalled();
+		});
+
+		it("joins one job whether or not a repeat start carries the hash", async () => {
+			vi.stubEnv("DOWNLOAD_START_GRACE_MS", "10");
+			const hanging = hangingDownload();
+			const { download } = fakeTelegram(hanging.fn);
+			const body = { peer: "-100123", channel: "-100123" };
+
+			const withHash = (await start({ ...body, accessHash: ACCESS_HASH })).json();
+			const without = (await start(body)).json();
+			const otherHash = (await start({ ...body, accessHash: "42" })).json();
+
+			expect(without.data.jobId).toBe(withHash.data.jobId);
+			expect(otherHash.data.jobId).toBe(withHash.data.jobId);
+			expect(download).toHaveBeenCalledTimes(1);
 		});
 	});
 
