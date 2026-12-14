@@ -122,6 +122,18 @@ export class TelegramUtils {
 			: null;
 	}
 
+	/** Builds the channel peer from its id and access hash alone, no entity cache involved. */
+	static inputPeerChannel(chatId: string, accessHash: string): Api.InputPeerChannel {
+		// Strip the Bot-API "-100" prefix so that InputPeerChannel.channelId
+		// is always a positive MTProto ID. Also strip a bare leading "-" as a
+		// safety fallback (e.g. "-1234" passed by mistake for a channel).
+		const rawId = chatId.replace(/^-100/, "").replace(/^-/, "");
+		return new Api.InputPeerChannel({
+			channelId: bigInt(rawId),
+			accessHash: bigInt(accessHash),
+		});
+	}
+
 	static hashSession(sessionId: string): string {
 		return createHash("sha256").update(sessionId, "utf8").digest("hex");
 	}

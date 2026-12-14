@@ -1,4 +1,4 @@
-import { Api, TelegramClient } from "teleproto";
+import { Api, TelegramClient, utils } from "teleproto";
 import bigInt from "big-integer";
 import { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { BaseRoute } from "../BaseRoute";
@@ -311,13 +311,57 @@ async function withFileLog(
 	}
 }
 
-/** GetMessages for the given ids; resolves the peer and channel first, retrying once after a dialog refresh. */
+const INT64_MIN = bigInt("-9223372036854775808");
+const INT64_MAX = bigInt("9223372036854775807");
+
+/** Telegram's answers to a channel id + access hash pair it does not accept for this account. */
+const ACCESS_HASH_REJECTED = new Set(["CHANNEL_INVALID", "CHANNEL_PRIVATE", "PEER_ID_INVALID"]);
+
+/** The channel built from the caller's access hash, or undefined when either value is unusable. */
+function channelFromAccessHash(
+	channel: string,
+	accessHash: string | undefined,
+): Api.TypeInputChannel | undefined {
+	// The regexes also keep out forms bigInt parses loosely ("1e5", usernames).
+	if (typeof accessHash !== "string" || !/^-?\d+$/.test(accessHash) || !/^-?\d+$/.test(channel)) {
+		return undefined;
+	}
+	const hash = bigInt(accessHash);
+	if (hash.lesser(INT64_MIN) || hash.greater(INT64_MAX)) return undefined;
+	return utils.getInputChannel(TelegramUtils.inputPeerChannel(channel, accessHash)) as Api.TypeInputChannel;
+}
+
+/**
+ * GetMessages for the given ids; resolves the peer and channel first, retrying once after a dialog refresh.
+ * A usable `accessHash` with `channel` skips both lookups; if Telegram rejects that pair,
+ * the lookup path runs once instead.
+ */
 async function fetchMessages(
 	tc: TelegramClient,
 	peer: string,
 	channel: string | undefined,
 	messageIds: number[],
+	accessHash?: string,
 ): Promise<Api.TypeMessage[]> {
+	const supplied = channel ? channelFromAccessHash(channel, accessHash) : undefined;
+	if (supplied) {
+		try {
+			const rawResult = await tc.invoke(
+				new Api.channels.GetMessages({
+					channel: supplied,
+					id: messageIds.map((msgId) => new Api.InputMessageID({ id: msgId })),
+				}),
+			);
+			return "messages" in rawResult ? (rawResult.messages as Api.TypeMessage[]) : [];
+		} catch (error) {
+			const code = TelegramUtils.telegramErrorCode(error);
+			if (!code || !ACCESS_HASH_REJECTED.has(code)) throw error;
+			console.warn(
+				`[DownloadAttachments] access hash rejected channel=${logSafe(channel)} telegram=${code}, resolving the channel instead`,
+			);
+		}
+	}
+
 	const resolve = async (entity: string) => {
 		try {
 			return await tc.getInputEntity(entity);
@@ -1132,7 +1176,8 @@ export class MessageRoute extends BaseRoute {
 		 * Requires S3 to be configured (S3_BUCKET, S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY).
 		 *
 		 * - Omit `channel` for private chats and basic groups.
-		 * - Supply `channel` for supergroups and channels.
+		 * - Supply `channel` for supergroups and channels, with its `accessHash` when
+		 *   known: the session's entity cache may not hold the channel.
 		 *
 		 * Answers 504 once DOWNLOAD_ATTACHMENTS_BUDGET_MS runs out (kept under the
 		 * 60 s proxy limit), 429 FLOOD_WAIT_N on a flood wait above
@@ -1148,11 +1193,13 @@ export class MessageRoute extends BaseRoute {
 					peer,
 					messageIds,
 					channel,
+					accessHash,
 				} = request.body as {
 					sessionId: string;
 					peer: string;
 					messageIds: number[];
 					channel?: string;
+					accessHash?: string;
 				};
 
 				if (!sessionId || !peer || !messageIds?.length) {
@@ -1188,7 +1235,7 @@ export class MessageRoute extends BaseRoute {
 					const result = await control.race(
 						this.withTelegramSession(sessionId, async (clientService) => {
 							const tc = clientService.getClient();
-							const rawMessages = await fetchMessages(tc, peer, channel, messageIds);
+							const rawMessages = await fetchMessages(tc, peer, channel, messageIds, accessHash);
 							control.throwIfAborted();
 
 							const results: Array<{ messageId: number; attachments: S3Attachment[] }> = [];
@@ -1240,16 +1287,17 @@ export class MessageRoute extends BaseRoute {
 		 * Starts (or joins) a background download of one message's attachments to
 		 * S3 and answers within DOWNLOAD_START_GRACE_MS: `done` with the URLs when
 		 * it finished in time (e.g. already on S3), else `running` with a job id
-		 * for GetDownloadStatus.
+		 * for GetDownloadStatus. Takes `channel` and `accessHash` like DownloadAttachments.
 		 */
 		fastify.post(
 			"/messages/StartDownloadAttachments",
 			async (request: FastifyRequest, reply: FastifyReply) => {
-				const { sessionId, peer, messageId, channel } = (request.body ?? {}) as {
+				const { sessionId, peer, messageId, channel, accessHash } = (request.body ?? {}) as {
 					sessionId?: string;
 					peer?: string;
 					messageId?: number;
 					channel?: string;
+					accessHash?: string;
 				};
 
 				if (
@@ -1275,6 +1323,7 @@ export class MessageRoute extends BaseRoute {
 				const session = sessionTag(sessionId);
 				const redact = sessionRedactor(sessionId);
 				const job = this.downloadJobs.start({
+					// Not the access hash: a repeat start with or without it joins the same download.
 					key: JSON.stringify([sessionId, peer, messageId, channel ?? null]),
 					sessionKey: sessionId,
 					messageId,
@@ -1284,7 +1333,7 @@ export class MessageRoute extends BaseRoute {
 						this.withTelegramSession(sessionId, async (clientService) => {
 							control.progress();
 							const tc = clientService.getClient();
-							const [msg] = await fetchMessages(tc, peer, channel, [messageId]);
+							const [msg] = await fetchMessages(tc, peer, channel, [messageId], accessHash);
 							control.throwIfAborted();
 							control.progress();
 							if (!(msg instanceof Api.Message)) return [];
