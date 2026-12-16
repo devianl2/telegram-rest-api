@@ -527,6 +527,67 @@ describe("download attachment routes", () => {
 			expect(invoke).toHaveBeenCalledTimes(2);
 		});
 
+		it("reports Telegram's rejection when the fallback cannot find the channel either", async () => {
+			const { tc, invoke } = uncachedChannel();
+			invoke.mockRejectedValueOnce(
+				Object.assign(new Error("400: CHANNEL_PRIVATE"), { code: 400, errorMessage: "CHANNEL_PRIVATE" }),
+			);
+
+			const response = await start({ peer: "-100123", channel: "-100123", accessHash: ACCESS_HASH });
+
+			const { data } = response.json();
+			expect(data).toMatchObject({ status: "failed", error: { code: 400 } });
+			expect(data.error.message).toContain("CHANNEL_PRIVATE");
+			expect(data.error.message).not.toContain("Could not find");
+			expect(tc.getDialogs).toHaveBeenCalledTimes(1);
+			expect(invoke).toHaveBeenCalledTimes(1);
+		});
+
+		it("reports the fallback's own Telegram error over the rejection", async () => {
+			const { invoke } = fakeTelegram(async () => Buffer.from("pdf"));
+			invoke
+				.mockRejectedValueOnce(channelInvalid())
+				.mockRejectedValueOnce(
+					Object.assign(new Error("400: MSG_ID_INVALID"), { code: 400, errorMessage: "MSG_ID_INVALID" }),
+				);
+
+			const response = await start({ peer: "-100123", channel: "-100123", accessHash: ACCESS_HASH });
+
+			const { data } = response.json();
+			expect(data.status).toBe("failed");
+			expect(data.error.message).toContain("MSG_ID_INVALID");
+			expect(invoke).toHaveBeenCalledTimes(2);
+		});
+
+		it.each([
+			["123", "-100123"],
+			["-100123", "123"],
+		])("uses the hash when peer %s and channel %s name the same channel", async (peer, channel) => {
+			const { tc, invoke } = uncachedChannel();
+
+			const response = await start({ peer, channel, accessHash: ACCESS_HASH });
+
+			expect(response.json().data).toMatchObject({ status: "done" });
+			expect(channelsOf(invoke)).toEqual([
+				new Api.InputChannel({ channelId: bigInt(123), accessHash: bigInt(ACCESS_HASH) }),
+			]);
+			expect(tc.getInputEntity).not.toHaveBeenCalled();
+		});
+
+		it.each(["-100999", "999", "@somechannel", "other/prefix"])(
+			"ignores the hash and checks peer %s as before when it is not the channel",
+			async (peer) => {
+				const { tc, invoke } = uncachedChannel();
+
+				const response = await start({ peer, channel: "-100123", accessHash: ACCESS_HASH });
+
+				expect(response.json().data).toMatchObject({ status: "failed" });
+				expect(tc.getInputEntity).toHaveBeenCalledWith(peer);
+				expect(invoke).not.toHaveBeenCalled();
+				expect(upload).not.toHaveBeenCalled();
+			},
+		);
+
 		it("does not fall back on an error that says nothing about the hash", async () => {
 			const { tc, invoke } = fakeTelegram(async () => Buffer.from("pdf"));
 			invoke.mockRejectedValue(
