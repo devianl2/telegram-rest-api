@@ -331,10 +331,16 @@ function channelFromAccessHash(
 	return utils.getInputChannel(TelegramUtils.inputPeerChannel(channel, accessHash)) as Api.TypeInputChannel;
 }
 
+/** True when `peer` names the same channel as the numeric `channel`, in "-100<id>" or bare form. */
+function peerIsChannel(peer: string, channel: string): boolean {
+	return /^-?\d+$/.test(peer) && TelegramUtils.bareChannelId(peer) === TelegramUtils.bareChannelId(channel);
+}
+
 /**
  * GetMessages for the given ids; resolves the peer and channel first, retrying once after a dialog refresh.
- * A usable `accessHash` with `channel` skips both lookups; if Telegram rejects that pair,
- * the lookup path runs once instead.
+ * A usable `accessHash` with `channel`, and a `peer` naming that channel, skips both lookups; if Telegram
+ * rejects that pair, the lookup path runs once instead. When that lookup path fails without a Telegram
+ * error of its own, Telegram's rejection is thrown, as it says why the channel is unreadable.
  */
 async function fetchMessages(
 	tc: TelegramClient,
@@ -343,7 +349,11 @@ async function fetchMessages(
 	messageIds: number[],
 	accessHash?: string,
 ): Promise<Api.TypeMessage[]> {
-	const supplied = channel ? channelFromAccessHash(channel, accessHash) : undefined;
+	// The hash path skips resolve(peer), and peer is still the S3 key prefix, so a peer that is not
+	// this channel takes the lookup path, which validates it as it always has.
+	const supplied =
+		channel && peerIsChannel(peer, channel) ? channelFromAccessHash(channel, accessHash) : undefined;
+	let rejected: unknown;
 	if (supplied) {
 		try {
 			const rawResult = await tc.invoke(
@@ -356,12 +366,27 @@ async function fetchMessages(
 		} catch (error) {
 			const code = TelegramUtils.telegramErrorCode(error);
 			if (!code || !ACCESS_HASH_REJECTED.has(code)) throw error;
+			rejected = error;
 			console.warn(
 				`[DownloadAttachments] access hash rejected channel=${logSafe(channel)} telegram=${code}, resolving the channel instead`,
 			);
 		}
 	}
 
+	try {
+		return await fetchMessagesByLookup(tc, peer, channel, messageIds);
+	} catch (error) {
+		// A Telegram error from the lookup (a flood wait, a dead session) has its own handling downstream; keep it.
+		throw rejected !== undefined && !TelegramUtils.telegramErrorCode(error) ? rejected : error;
+	}
+}
+
+async function fetchMessagesByLookup(
+	tc: TelegramClient,
+	peer: string,
+	channel: string | undefined,
+	messageIds: number[],
+): Promise<Api.TypeMessage[]> {
 	const resolve = async (entity: string) => {
 		try {
 			return await tc.getInputEntity(entity);

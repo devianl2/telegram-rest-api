@@ -94,7 +94,7 @@ describe("DownloadAttachments and StartDownloadAttachments access hash", () => {
 
 	const syncBody = (extra: object = {}) => ({
 		sessionId: "sess-hash",
-		peer: "456",
+		peer: CHANNEL_ID,
 		messageIds: [7],
 		channel: CHANNEL_ID,
 		...extra,
@@ -102,7 +102,7 @@ describe("DownloadAttachments and StartDownloadAttachments access hash", () => {
 
 	const startBody = (extra: object = {}) => ({
 		sessionId: "sess-hash",
-		peer: "456",
+		peer: CHANNEL_ID,
 		messageId: 7,
 		channel: CHANNEL_ID,
 		...extra,
@@ -150,6 +150,21 @@ describe("DownloadAttachments and StartDownloadAttachments access hash", () => {
 			expect(res.statusCode).toBe(200);
 			expect(getMessages).toEqual([{ channelId: CHANNEL_ID, accessHash: hash, ids: [7] }]);
 		});
+	});
+
+	describe("peer that is not the channel", () => {
+		it.each(["456", "-100456", "somechannel"])(
+			"sync: a hash with peer %s resolves through the entity cache and dialog refresh",
+			async (peer) => {
+				const { tg, getMessages } = setup();
+
+				const res = await post("/messages/DownloadAttachments", syncBody({ peer, accessHash: SUPPLIED_HASH }));
+
+				expect(res.statusCode).toBe(200);
+				expect(tg.client.getInputEntity).toHaveBeenCalledWith(peer);
+				expect(getMessages).toEqual([{ channelId: CACHED_CHANNEL_ID, accessHash: CACHED_HASH, ids: [7] }]);
+			},
+		);
 	});
 
 	describe("hash absent or not a whole number", () => {
