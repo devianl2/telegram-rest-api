@@ -35,16 +35,7 @@ export class ChatRoute extends BaseRoute {
 		chatId: string,
 		accessHash?: string,
 	): Promise<Api.TypeInputPeer> {
-		if (accessHash) {
-			// Strip the Bot-API "-100" prefix so that InputPeerChannel.channelId
-			// is always a positive MTProto ID. Also strip a bare leading "-" as a
-			// safety fallback (e.g. "-1234" passed by mistake for a channel).
-			const rawId = chatId.replace(/^-100/, "").replace(/^-/, "");
-			return new Api.InputPeerChannel({
-				channelId: bigInt(rawId),
-				accessHash: bigInt(accessHash),
-			});
-		}
+		if (accessHash) return TelegramUtils.inputPeerChannel(chatId, accessHash);
 
 		const entity = await client.getEntity(bigInt(chatId));
 

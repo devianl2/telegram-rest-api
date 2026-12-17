@@ -122,6 +122,19 @@ export class TelegramUtils {
 			: null;
 	}
 
+	/** The positive MTProto channel id behind a Bot-API "-100<id>", a bare "<id>" or a mistaken "-<id>". */
+	static bareChannelId(chatId: string): string {
+		return chatId.replace(/^-100/, "").replace(/^-/, "");
+	}
+
+	/** Builds the channel peer from its id and access hash alone, no entity cache involved. */
+	static inputPeerChannel(chatId: string, accessHash: string): Api.InputPeerChannel {
+		return new Api.InputPeerChannel({
+			channelId: bigInt(TelegramUtils.bareChannelId(chatId)),
+			accessHash: bigInt(accessHash),
+		});
+	}
+
 	static hashSession(sessionId: string): string {
 		return createHash("sha256").update(sessionId, "utf8").digest("hex");
 	}
