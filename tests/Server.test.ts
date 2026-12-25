@@ -45,9 +45,6 @@ vi.mock("../src/services/HeapPressureGuard", () => ({
 	},
 }));
 vi.mock("../src/services/S3UploadService", () => ({ S3UploadService: { isConfigured: () => true } }));
-vi.mock("../src/services/DeliveryDispatcher", () => ({
-	DeliveryDispatcher: { discardStrandedMessages: vi.fn().mockResolvedValue(undefined) },
-}));
 
 describe("server shutdown", () => {
 	const listenersBefore = process.listeners("SIGTERM");
