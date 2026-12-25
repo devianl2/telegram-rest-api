@@ -1,4 +1,4 @@
-import { eq, and, asc, lte } from "drizzle-orm";
+import { eq, and, asc, lte, isNull, ne, notLike, or, count } from "drizzle-orm";
 import { NodePgDatabase } from "drizzle-orm/node-postgres";
 import { DatabaseClient } from "../database/DatabaseClient";
 import { messages, telegramSessions, tenantMessageState } from "../database/schema";
@@ -23,6 +23,31 @@ const CALLBACK_TIMEOUT_MS = parseInt(
 	10,
 );
 
+export const STRANDED_ERROR = "stranded by the old delivery cursor";
+
+/**
+ * Failed rows that wait for the tenant to come back: no HTTP answer, or a 5xx.
+ * Rows refused with a 4xx and rows marked {@link STRANDED_ERROR} (the old
+ * cursor already delivered them) stay failed and must never be sent again.
+ */
+export const awaitsReplay = () =>
+	and(
+		eq(messages.status, "delivery_failed"),
+		or(
+			isNull(messages.last_delivery_error),
+			and(
+				ne(messages.last_delivery_error, STRANDED_ERROR),
+				notLike(messages.last_delivery_error, "HTTP 4%"),
+			),
+		),
+	);
+
+const undelivered = (sessionId: bigint) =>
+	and(
+		eq(messages.session_id, sessionId),
+		or(eq(messages.status, "downloaded"), awaitsReplay()),
+	);
+
 /**
  * Push-based message delivery.
  *
@@ -43,14 +68,16 @@ const CALLBACK_TIMEOUT_MS = parseInt(
  * lost and no session ever has two concurrent chains (which would break the
  * delivery order).
  *
- * Retry behaviour is unchanged from the original scheduler: a failed POST
- * sets `next_delivery_attempt_at` with linear back-off and the chain parks;
- * the sweeper re-wakes the session once the delay expires. After
- * `CALLBACK_MAX_RETRIES` the message is marked `delivery_failed`.
+ * Retry behaviour: a failed POST sets `next_delivery_attempt_at` with linear
+ * back-off and the chain parks; the sweeper re-wakes the session once the
+ * delay expires. After `CALLBACK_MAX_RETRIES` the message is marked
+ * `delivery_failed`. If the tenant was unreachable, the failed row stays the
+ * head of its session's queue and blocks the newer rows, so order is kept; the
+ * sweeper replays it. A row refused with a 4xx leaves the queue for good.
  */
 export class DeliveryDispatcher {
-	/** Sessions with a currently running delivery chain. */
-	private static readonly running = new Set<string>();
+	/** The running delivery chain (or flush) of each session. */
+	private static readonly running = new Map<string, Promise<void>>();
 
 	/** Sessions that were woken while their chain was running (or starting). */
 	private static readonly pendingWake = new Set<string>();
@@ -65,9 +92,38 @@ export class DeliveryDispatcher {
 		DeliveryDispatcher.pendingWake.add(key);
 
 		if (DeliveryDispatcher.running.has(key)) return;
-		DeliveryDispatcher.running.add(key);
+		DeliveryDispatcher.running.set(key, DeliveryDispatcher.runChain(sessionId, key));
+	}
 
-		void DeliveryDispatcher.runChain(sessionId, key);
+	/**
+	 * Delivers every undelivered row of an ended session, oldest first and
+	 * without waiting for back-off, stopping at the first failed POST. Runs as
+	 * the session's chain: waits for a running one, and wakes meanwhile wait
+	 * for it. Returns whether no undelivered row is left.
+	 */
+	static async flush(sessionId: bigint, callbackUrl: string): Promise<boolean> {
+		const key = sessionId.toString();
+		let chain: Promise<void> | undefined;
+		while ((chain = DeliveryDispatcher.running.get(key))) await chain;
+
+		const delivery = (async () => {
+			let deliveredId: bigint | null;
+			do {
+				deliveredId = await this.forwardNext(sessionId, callbackUrl, { ignoreBackoff: true });
+			} while (deliveredId !== null);
+		})();
+		DeliveryDispatcher.running.set(key, delivery.catch(() => {}));
+		try {
+			await delivery;
+		} finally {
+			DeliveryDispatcher.running.delete(key);
+			if (DeliveryDispatcher.pendingWake.has(key)) DeliveryDispatcher.wake(sessionId);
+		}
+
+		const [left] = await DatabaseClient.getInstance().execute((d) =>
+			d.select({ count: count() }).from(messages).where(undelivered(sessionId)),
+		);
+		return left.count === 0;
 	}
 
 	/** Whether a delivery chain is currently running for the session. */
@@ -137,17 +193,19 @@ export class DeliveryDispatcher {
 	}
 
 	/**
-	 * Finds the oldest `downloaded` message of the session and attempts to
+	 * Finds the oldest undelivered message of the session and attempts to
 	 * forward it.
 	 *
 	 * Returns the forwarded message's `id` on success, or `null` when:
 	 *  - There are no more messages to forward
-	 *  - The next message is waiting for its retry delay to expire
+	 *  - The next message is `delivery_failed` or waiting for its retry delay
+	 *    (unless `ignoreBackoff`)
 	 *  - The HTTP POST to the callback URL failed
 	 */
 	private static async forwardNext(
 		sessionId: bigint,
 		callbackUrl: string,
+		{ ignoreBackoff = false } = {},
 	): Promise<bigint | null> {
 		const db = DatabaseClient.getInstance();
 
@@ -156,16 +214,12 @@ export class DeliveryDispatcher {
 				.select({
 					id: messages.id,
 					raw_payload: messages.raw_payload,
+					status: messages.status,
 					delivery_retry_count: messages.delivery_retry_count,
 					next_delivery_attempt_at: messages.next_delivery_attempt_at,
 				})
 				.from(messages)
-				.where(
-					and(
-						eq(messages.session_id, sessionId),
-						eq(messages.status, "downloaded"),
-					),
-				)
+				.where(undelivered(sessionId))
 				.orderBy(asc(messages.id))
 				.limit(1);
 
@@ -173,8 +227,10 @@ export class DeliveryDispatcher {
 			if (!nextMsg) return null;
 
 			if (
-				nextMsg.next_delivery_attempt_at &&
-				nextMsg.next_delivery_attempt_at > new Date()
+				!ignoreBackoff &&
+				(nextMsg.status === "delivery_failed" ||
+					(nextMsg.next_delivery_attempt_at &&
+						nextMsg.next_delivery_attempt_at > new Date()))
 			) {
 				return null;
 			}
@@ -208,7 +264,7 @@ export class DeliveryDispatcher {
 				.set({
 					status: "delivery_failed",
 					delivery_failed_at: new Date(),
-					last_delivery_error: "stranded by the old delivery cursor",
+					last_delivery_error: STRANDED_ERROR,
 				})
 				.from(tenantMessageState)
 				.where(
@@ -297,6 +353,7 @@ export class DeliveryDispatcher {
 			});
 
 			if (!res.ok) {
+				// awaitsReplay() matches stored errors on this "HTTP <status>" prefix.
 				return {
 					ok: false,
 					error: `HTTP ${res.status} ${res.statusText}`,
