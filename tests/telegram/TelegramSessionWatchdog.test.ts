@@ -84,6 +84,7 @@ import { TelegramClientService } from "../../src/telegram/TelegramClientService"
 import { TelegramSessionWatchdog } from "../../src/telegram/TelegramSessionWatchdog";
 import { EventHandler } from "../../src/telegram/EventHandler";
 import { TelegramUtils } from "../../src/telegram/TelegramUtils";
+import { UpdatePositionStore } from "../../src/telegram/UpdatePositionStore";
 
 interface FakeSession {
 	serverPosition: number;
@@ -130,6 +131,11 @@ function addSession(
 		status: "active",
 	});
 	return session;
+}
+
+function storePosition(sessionId: string, pts: number): void {
+	const row = sessionRows.find(({ session_id }) => session_id === sessionId)!;
+	row.update_state = { pts, qts: 0, date: 0, seq: 0, channels: {} };
 }
 
 function fakeClientOf(session: FakeSession) {
@@ -625,6 +631,23 @@ describe("TelegramSessionWatchdog stalled sessions", () => {
 			expect(invalidate).toHaveBeenCalledWith("synced", "receiving_updates_stalled", expect.objectContaining({ trigger: "stalled" }));
 		});
 
+		it("reconnects a session again on a later stall when its fresh client had caught up from the stored position before its first check", async () => {
+			const session = addSession("caught-up", 105, 100);
+			storePosition("caught-up", 100);
+
+			await tickAfter(watchdog, 0);
+			await tickAfter(watchdog, 5);
+			session.localPosition = 105;
+			await tickAfter(watchdog, 1);
+			session.serverPosition = 110;
+			await tickAfter(watchdog, 120);
+			await tickAfter(watchdog, 5);
+			await flushReconnects();
+
+			expect(TelegramClientService.removeFromPool).toHaveBeenCalledTimes(2);
+			expect(invalidate).not.toHaveBeenCalled();
+		});
+
 		it("ends a session that is still behind five minutes after the reconnect", async () => {
 			addSession("stuck", 500, 100);
 
@@ -888,6 +911,7 @@ describe("TelegramSessionWatchdog existing behaviour", () => {
 
 	it("looks a stalled session up only among active rows", async () => {
 		addSession("stalled", 500, 100);
+		vi.spyOn(UpdatePositionStore, "load").mockResolvedValue(null);
 
 		await tickAfter(watchdog, 0);
 		await tickAfter(watchdog, 5);
@@ -3044,6 +3068,68 @@ describe("TelegramSessionWatchdog in-place reconnects", () => {
 			expect(invalidate).not.toHaveBeenCalled();
 		});
 
+		it("is not rebuilt a second time when the new client loses its replies too, but ended by the stall check", async () => {
+			const lossy = addPooledSession("lossy");
+			lossy.serverPosition = 500;
+			storePosition("lossy", 100);
+			addHealthySessions(2);
+
+			await tickNow();
+			await tickEveryMinute(4);
+			await reportLostCatchUps("lossy");
+			await tickNow();
+			expect(pooledSessionIds.has("lossy")).toBe(true);
+
+			await tickEveryMinute(4);
+			await reportLostCatchUps("lossy");
+
+			expect(createCallsOf("lossy")).toBe(1);
+			expect(TelegramClientService.removeFromPool).toHaveBeenCalledTimes(1);
+			expect(invalidate).not.toHaveBeenCalled();
+
+			await tickEveryMinute(2);
+
+			expect(createCallsOf("lossy")).toBe(1);
+			expect(invalidate).toHaveBeenCalledTimes(1);
+			expect(invalidate).toHaveBeenCalledWith(
+				"lossy",
+				"receiving_updates_stalled",
+				expect.objectContaining({ trigger: "stalled" }),
+			);
+		});
+
+		it("is neither rebuilt again nor ended when its position is level and only a supergroup's replies keep getting lost", async () => {
+			addPooledSession("lossy");
+			storePosition("lossy", 100);
+			addHealthySessions(2);
+
+			for (let round = 0; round < 4; round++) {
+				await reportLostCatchUps("lossy");
+				await tickNow();
+				await tickEveryMinute(4);
+			}
+
+			expect(createCallsOf("lossy")).toBe(1);
+			expect(invalidate).not.toHaveBeenCalled();
+		});
+
+		it("is reconnected, not ended, on a stall hours after the new client had caught up before its first check", async () => {
+			const lossy = addPooledSession("lossy");
+			lossy.serverPosition = 105;
+			storePosition("lossy", 100);
+			addHealthySessions(2);
+
+			await reportLostCatchUps("lossy");
+			await tickNow();
+			lossy.localPosition = 105;
+			await tickEveryMinute(120);
+			lossy.serverPosition = 110;
+			await tickEveryMinute(7);
+
+			expect(createCallsOf("lossy")).toBe(2);
+			expect(invalidate).not.toHaveBeenCalled();
+		});
+
 		it("is left alone while it is being reconnected", async () => {
 			const reconnecting = addDeadSession("reconnecting");
 			connectNeverSettles(reconnecting);
@@ -3065,7 +3151,8 @@ describe("TelegramSessionWatchdog in-place reconnects", () => {
 			await reportLostCatchUps("lossy");
 			await tickNow();
 			if (createCallsOf("lossy") === 1) attemptMinutes.push(0);
-			expect(reconnectingNotices("lossy")).toHaveLength(1);
+			expect(reconnectingNotices("lossy")).toHaveLength(0);
+			expect(reconnectFailedNotices("lossy")).toHaveLength(1);
 			for (let minute = 1; minute <= 8; minute++) {
 				const attemptsBefore = createCallsOf("lossy");
 				await tickEveryMinute(1);

@@ -11,6 +11,7 @@ import { SessionStatus } from "../database/constants/SessionStatus";
 import { SessionCallbackService } from "../services/SessionCallbackService";
 import { SessionDisconnectReason, SessionEndTrigger } from "./SessionDisconnectReason";
 import { telegramSessions } from "../database/schema";
+import { UpdatePositionStore } from "./UpdatePositionStore";
 
 interface TelegramSessionRecord {
 	id: bigint;
@@ -36,9 +37,10 @@ interface TelegramSessionRecord {
  * 2. **Stalled session** — a session is pooled and authorized, but its update
  *    position stays behind the server for several minutes. It is reconnected
  *    once with a fresh client, without telling Chat-X; if it stalls again
- *    before the fresh client has received an update, it is ended. Nothing is done
- *    while most of the pool is behind, which points to a Telegram issue rather
- *    than to one session.
+ *    before the fresh client has received an update, it is ended. A rebuild
+ *    after lost catch-up replies counts as that one reconnect. Nothing is
+ *    done while most of the pool is behind, which points to a Telegram issue
+ *    rather than to one session.
  *
  * 3. **Session that is not connected** — a session is active in the database
  *    but absent from the pool (e.g. the process crashed and restarted without
@@ -145,10 +147,10 @@ export class TelegramSessionWatchdog {
 	>();
 
 	/**
-	 * Sessions reconnected because of a stall, with the fresh
-	 * client's first local pts (null until read). A client without a stored position starts
-	 * at the server's pts, so being level proves nothing; only a pts above that first
-	 * reading shows an update arrived.
+	 * Sessions reconnected because of a stall or lost catch-up replies, with the pts the
+	 * fresh client must pass to show an update arrived: where the session stood before, or,
+	 * without a stored position, the fresh client's first local pts (null until read), as
+	 * such a client starts at the server's pts.
 	 */
 	private readonly stallReconnectBaselines = new Map<string, number | null>();
 
@@ -260,7 +262,11 @@ export class TelegramSessionWatchdog {
 		try {
 			await this.runOncePerSession(sessionId, async () => {
 				if (kind === "catch_up_lost") {
+					const baseline = await this.positionBeforeRecovery(sessionId, client);
 					if (this.isReconnecting(sessionId)) return;
+					// Already reconnected once and nothing arrived since: the stall check ends it if it stays behind.
+					if (this.stallReconnectBaselines.has(sessionId)) return;
+					this.stallReconnectBaselines.set(sessionId, baseline);
 					console.warn(
 						`[Watchdog] Session=${TelegramUtils.hashSession(sessionId).slice(0, 12)} lost ${LOST_CATCH_UP_REPLIES_BEFORE_REBUILD} catch-up replies in a row — rebuilding the connection`,
 					);
@@ -656,13 +662,17 @@ export class TelegramSessionWatchdog {
 			}
 
 			if (!this.stallReconnectBaselines.has(stalled.sessionId)) {
-				this.stallReconnectBaselines.set(stalled.sessionId, null);
+				const client = TelegramClientService.getFromPool(stalled.sessionId);
+				if (!client) continue;
+				this.stallReconnectBaselines.set(
+					stalled.sessionId,
+					await this.positionBeforeRecovery(stalled.sessionId, client),
+				);
 				this.stallTrackers.delete(stalled.sessionId);
 				console.warn(
 					`[Watchdog] Session user=${info.telegram_user_id} stopped receiving updates for ${stalled.stalledForSeconds}s (local pts=${stalled.localPosition}, server pts=${stalled.serverPosition}) — reconnecting once because of a stall`,
 				);
-				const client = TelegramClientService.getFromPool(stalled.sessionId);
-				if (client) await this.handOverToReconnect(stalled.sessionId, client);
+				await this.handOverToReconnect(stalled.sessionId, client);
 				continue;
 			}
 
@@ -679,6 +689,15 @@ export class TelegramSessionWatchdog {
 			);
 			this.stallReconnectBaselines.delete(stalled.sessionId);
 		}
+	}
+
+	private async positionBeforeRecovery(
+		sessionId: string,
+		client: TelegramClientService,
+	): Promise<number | null> {
+		const stored = await UpdatePositionStore.load(sessionId);
+		if (!stored) return null;
+		return client.getClient().updateManager.state?.pts ?? stored.pts;
 	}
 
 	private async revokeUnauthorizedSession(
