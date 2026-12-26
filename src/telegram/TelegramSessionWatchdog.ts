@@ -1003,7 +1003,10 @@ export class TelegramSessionWatchdog {
 
 				if (await this.stopWhenEndedWhileReconnecting(session, client, pooledClient)) return;
 
-				if (!pooledClient) {
+				if (pooledClient) {
+					// Its event handler keeps running, so the fetch at a handler's start does not happen.
+					TelegramClientService.fetchSupergroupDifferences(sessionId);
+				} else {
 					TelegramClientService.addToPool(sessionId, client, session.telegram_user_id);
 				}
 				this.lastEmittedReason.delete(sessionId);

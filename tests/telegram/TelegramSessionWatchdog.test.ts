@@ -76,6 +76,7 @@ vi.mock("../../src/telegram/TelegramClientService", () => ({
 		create: vi.fn(),
 		addToPool: vi.fn(),
 		removeFromPool: vi.fn(),
+		fetchSupergroupDifferences: vi.fn(),
 	},
 }));
 

@@ -1766,6 +1766,74 @@ describe("update position", () => {
 			vi.unstubAllEnvs();
 		}
 	});
+
+	it("fetches each tracked supergroup's difference after a dead client is connected again in place", async () => {
+		vi.useFakeTimers();
+		vi.stubEnv("TELEGRAM_API_ID", "1");
+		vi.stubEnv("TELEGRAM_API_HASH", "hash");
+		vi.stubEnv("SERVER_NAME", "test-server");
+		vi.stubEnv("WATCHDOG_INTERVAL_SECONDS", "60");
+		vi.spyOn(console, "log").mockImplementation(() => {});
+		vi.spyOn(console, "warn").mockImplementation(() => {});
+		vi.spyOn(DatabaseClient, "getInstance").mockReturnValue({
+			execute: async () => [
+				{ id: 7n, session_id: "", telegram_user_id: "42", callback_url: null, status: "active", disconnect_reason: null },
+			],
+		} as never);
+
+		// Only the network is faked; the library's own connect() runs on the sender that died.
+		const sender = {
+			lifecycle: "connected",
+			isConnected: () => sender.lifecycle === "connected",
+			get _disconnected() {
+				return sender.lifecycle !== "connected";
+			},
+			authKey: { getKey: () => undefined },
+			connect: vi.fn(async () => {
+				sender.lifecycle = "connected";
+			}),
+			send: async () => undefined,
+			disconnect: async () => {
+				sender.lifecycle = "dead";
+			},
+			addStateToQueue: (state: { request: unknown; resolve: (value: unknown) => void }) =>
+				state.resolve(
+					state.request instanceof Api.updates.GetState
+						? new Api.updates.State({ pts: 100, qts: 0, date: 1, seq: 0, unreadCount: 0 })
+						: emptyDialogs,
+				),
+		};
+		const watchdog = new TelegramSessionWatchdog();
+		const service = TelegramClientService.create("");
+		const client = service.getClient();
+		try {
+			const internals = client as unknown as { _sender: unknown; _connectedDeferred: { resolve: () => void } };
+			internals._sender = sender;
+			internals._connectedDeferred.resolve();
+			await service.connect();
+			TelegramClientService.addToPool("", service, "42");
+			watchdog.start();
+			await vi.advanceTimersByTimeAsync(10_000);
+			const updateManager = client.updateManager as unknown as UpdateManagerInternals;
+			updateManager.getOrCreateChannel("1234567890").pts.init(70);
+			const fetchChannelDifference = vi
+				.spyOn(updateManager, "fetchChannelDifference")
+				.mockResolvedValue(undefined);
+
+			sender.lifecycle = "dead";
+			await vi.advanceTimersByTimeAsync(60_000);
+
+			expect(sender.connect).toHaveBeenCalledTimes(1);
+			expect(TelegramClientService.getFromPool("")).toBe(service);
+			expect(client.listEventHandlers()).toHaveLength(1);
+			expect(fetchChannelDifference.mock.calls).toEqual([["1234567890"]]);
+		} finally {
+			watchdog.stop();
+			TelegramClientService.removeFromPool("", service);
+			await service.destroy();
+			vi.unstubAllEnvs();
+		}
+	});
 });
 
 describe("update gap too long to replay", () => {

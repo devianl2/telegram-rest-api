@@ -154,6 +154,10 @@ export class TelegramClientService implements TelegramClientInterface {
 		}
 	}
 
+	static fetchSupergroupDifferences(sessionId: string): void {
+		TelegramClientService.eventHandlers.get(sessionId)?.fetchSupergroupDifferences();
+	}
+
 	static hasEnded(sessionId: string): boolean {
 		return TelegramClientService.endedSessionIds.has(sessionId);
 	}

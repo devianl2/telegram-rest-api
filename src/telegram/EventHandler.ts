@@ -166,10 +166,7 @@ export class EventHandler {
 			updateManager.recentMessageKeys.clear();
 			updateManager.recentMessageQueue.length = 0;
 			await this.client.catchUp();
-			// catchUp fetches only the global difference; a supergroup's gap would wait for its next update.
-			for (const channelId of Object.keys(position.channels)) {
-				void updateManager.fetchChannelDifference(channelId);
-			}
+			this.fetchSupergroupDifferences();
 		}
 
 		await this.delay(INIT_DELAY_MS);
@@ -182,6 +179,14 @@ export class EventHandler {
 		}
 
 		console.log(`[EventHandler] Started for user ${this.telegramUserId}`);
+	}
+
+	/** The library's connect and catchUp leave supergroups out; a gap there would wait for the group's next update. */
+	fetchSupergroupDifferences(): void {
+		const updateManager = this.updateManager();
+		for (const channelId of updateManager.channels.keys()) {
+			void updateManager.fetchChannelDifference(channelId);
+		}
 	}
 
 	stop(): void {
