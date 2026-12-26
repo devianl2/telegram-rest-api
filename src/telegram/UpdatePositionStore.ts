@@ -1,6 +1,7 @@
 import { eq, sql } from "drizzle-orm";
 import { DatabaseClient } from "../database/DatabaseClient";
 import { telegramSessions, type UpdatePosition } from "../database/schema";
+import { TelegramUtils } from "./TelegramUtils";
 
 interface ChannelTracker {
 	pts: { inited(): boolean; current(): number; init(pts: number): void };
@@ -17,28 +18,37 @@ export interface UpdateManagerInternals {
 	fetchChannelDifference(channelId: string): Promise<void>;
 }
 
+/** A drizzle error carries the bound session string, which is the auth key, so only the cause's message is passed on. */
+function withoutSessionString(error: unknown): never {
+	throw new Error(`Update position query failed: ${TelegramUtils.loggableErrorMessage(error)}`);
+}
+
 export class UpdatePositionStore {
 	static async load(sessionId: string): Promise<UpdatePosition | null> {
-		const rows = await DatabaseClient.getInstance().execute((d) =>
-			d
-				.select({ update_state: telegramSessions.update_state })
-				.from(telegramSessions)
-				.where(eq(telegramSessions.session_id, sessionId))
-				.limit(1),
-		);
+		const rows = await DatabaseClient.getInstance()
+			.execute((d) =>
+				d
+					.select({ update_state: telegramSessions.update_state })
+					.from(telegramSessions)
+					.where(eq(telegramSessions.session_id, sessionId))
+					.limit(1),
+			)
+			.catch(withoutSessionString);
 		return rows[0]?.update_state ?? null;
 	}
 
 	/** Stored supergroup entries stay unless the new position carries them: the library clears its trackers on every disconnect. */
 	static async save(sessionId: string, position: UpdatePosition): Promise<void> {
-		await DatabaseClient.getInstance().execute((d) =>
-			d
-				.update(telegramSessions)
-				.set({
-					update_state: sql`jsonb_set(${JSON.stringify(position)}::jsonb, '{channels}', coalesce(${telegramSessions.update_state}->'channels', '{}'::jsonb) || ${JSON.stringify(position.channels)}::jsonb)`,
-				})
-				.where(eq(telegramSessions.session_id, sessionId)),
-		);
+		await DatabaseClient.getInstance()
+			.execute((d) =>
+				d
+					.update(telegramSessions)
+					.set({
+						update_state: sql`jsonb_set(${JSON.stringify(position)}::jsonb, '{channels}', coalesce(${telegramSessions.update_state}->'channels', '{}'::jsonb) || ${JSON.stringify(position.channels)}::jsonb)`,
+					})
+					.where(eq(telegramSessions.session_id, sessionId)),
+			)
+			.catch(withoutSessionString);
 	}
 
 	static seed(updateManager: UpdateManagerInternals, position: UpdatePosition): void {
