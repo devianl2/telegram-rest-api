@@ -76,6 +76,7 @@ vi.mock("../../src/telegram/TelegramClientService", () => ({
 		create: vi.fn(),
 		addToPool: vi.fn(),
 		removeFromPool: vi.fn(),
+		fetchSupergroupDifferences: vi.fn(),
 	},
 }));
 
@@ -84,6 +85,7 @@ import { TelegramClientService } from "../../src/telegram/TelegramClientService"
 import { TelegramSessionWatchdog } from "../../src/telegram/TelegramSessionWatchdog";
 import { EventHandler } from "../../src/telegram/EventHandler";
 import { TelegramUtils } from "../../src/telegram/TelegramUtils";
+import { UpdatePositionStore } from "../../src/telegram/UpdatePositionStore";
 
 interface FakeSession {
 	serverPosition: number;
@@ -130,6 +132,11 @@ function addSession(
 		status: "active",
 	});
 	return session;
+}
+
+function storePosition(sessionId: string, pts: number): void {
+	const row = sessionRows.find(({ session_id }) => session_id === sessionId)!;
+	row.update_state = { pts, qts: 0, date: 0, seq: 0, channels: {} };
 }
 
 function fakeClientOf(session: FakeSession) {
@@ -184,6 +191,13 @@ async function flushReconnects(): Promise<void> {
 async function tickAfter(watchdog: TelegramSessionWatchdog, minutes: number) {
 	await vi.advanceTimersByTimeAsync(minutes * MINUTE_MS);
 	await runTick(watchdog);
+}
+
+async function stallPastItsReconnect(watchdog: TelegramSessionWatchdog) {
+	await tickAfter(watchdog, 0);
+	await tickAfter(watchdog, 5);
+	await tickAfter(watchdog, 1);
+	await tickAfter(watchdog, 5);
 }
 
 function logLinesContaining(spy: ReturnType<typeof vi.spyOn>, text: string) {
@@ -262,16 +276,23 @@ describe("TelegramSessionWatchdog stalled sessions", () => {
 		expect(invalidate).not.toHaveBeenCalled();
 	});
 
-	it("disconnects a session after five minutes behind the server", async () => {
+	it("reconnects a session after five minutes behind the server instead of ending it", async () => {
 		addSession("stalled", 500, 100);
 
 		await tickAfter(watchdog, 0);
 		await tickAfter(watchdog, 4);
-		expect(invalidate).not.toHaveBeenCalled();
+		expect(TelegramClientService.removeFromPool).not.toHaveBeenCalled();
 
 		await tickAfter(watchdog, 1);
 
-		expect(invalidate).toHaveBeenCalledWith("stalled", "receiving_updates_stalled", expect.objectContaining({ trigger: "stalled" }));
+		expectHandedOverToReconnect("stalled");
+		expect(notify).not.toHaveBeenCalled();
+		expect(
+			logLinesContaining(
+				warnSpy,
+				"[Watchdog] Session user=user-stalled stopped receiving updates for 300s (local pts=100, server pts=500) — reconnecting once because of a stall",
+			),
+		).toHaveLength(1);
 	});
 
 	it("resets the stall timer when the local position moves", async () => {
@@ -286,7 +307,7 @@ describe("TelegramSessionWatchdog stalled sessions", () => {
 
 		await tickAfter(watchdog, 1);
 
-		expect(invalidate).toHaveBeenCalledWith("catching-up", "receiving_updates_stalled", expect.objectContaining({ trigger: "stalled" }));
+		expectHandedOverToReconnect("catching-up");
 	});
 
 	it("skips a session without update state", async () => {
@@ -337,10 +358,10 @@ describe("TelegramSessionWatchdog stalled sessions", () => {
 
 		await tickAfter(watchdog, 5);
 
-		expect(invalidate).toHaveBeenCalledWith("probe-failed", "receiving_updates_stalled", expect.objectContaining({ trigger: "stalled" }));
+		expectHandedOverToReconnect("probe-failed");
 	});
 
-	it("disconnects the one stalled session among healthy ones", async () => {
+	it("reconnects the one stalled session among healthy ones", async () => {
 		addSession("stalled", 500, 100);
 		for (const sessionId of ["healthy-one", "healthy-two", "healthy-three"]) {
 			addSession(sessionId, 100, 100);
@@ -349,8 +370,8 @@ describe("TelegramSessionWatchdog stalled sessions", () => {
 		await tickAfter(watchdog, 0);
 		await tickAfter(watchdog, 5);
 
-		expect(invalidate).toHaveBeenCalledTimes(1);
-		expect(invalidate).toHaveBeenCalledWith("stalled", "receiving_updates_stalled", expect.objectContaining({ trigger: "stalled" }));
+		expect(TelegramClientService.removeFromPool).toHaveBeenCalledTimes(1);
+		expectHandedOverToReconnect("stalled");
 	});
 
 	it("disconnects nobody when sessions fall behind on different ticks and most are behind", async () => {
@@ -398,7 +419,7 @@ describe("TelegramSessionWatchdog stalled sessions", () => {
 		expect(invalidate).not.toHaveBeenCalled();
 	});
 
-	it("disconnects a session that is still behind five minutes after the catch-up request", async () => {
+	it("reconnects a session that is still behind five minutes after the catch-up request", async () => {
 		const session = addSession("hung", 500, 100);
 		session.catchUp = vi.fn(() => new Promise<void>(() => {}));
 
@@ -406,7 +427,7 @@ describe("TelegramSessionWatchdog stalled sessions", () => {
 		await tickAfter(watchdog, 5);
 
 		expect(session.catchUp).toHaveBeenCalledTimes(1);
-		expect(invalidate).toHaveBeenCalledWith("hung", "receiving_updates_stalled", expect.objectContaining({ trigger: "stalled" }));
+		expectHandedOverToReconnect("hung");
 	});
 
 	it("notes in the log that the watchdog asks a lagging session to catch up, at most once per ten minutes", async () => {
@@ -433,7 +454,7 @@ describe("TelegramSessionWatchdog stalled sessions", () => {
 		pendingLookupFailures = 1;
 		await tickAfter(watchdog, 1);
 
-		expect(invalidate).toHaveBeenCalledWith("stalled", "receiving_updates_stalled", expect.objectContaining({ trigger: "stalled" }));
+		expectHandedOverToReconnect("stalled");
 	});
 
 	it("logs no catch-up line for a session that never falls behind", async () => {
@@ -484,22 +505,27 @@ describe("TelegramSessionWatchdog stalled sessions", () => {
 		const session = addSession("stalled", 500, 100);
 		notify.mockResolvedValue(false);
 
-		await tickAfter(watchdog, 0);
-		await tickAfter(watchdog, 5);
+		await stallPastItsReconnect(watchdog);
+		await tickAfter(watchdog, 1);
 		sessions.delete("stalled");
 		await tickAfter(watchdog, 1);
 		sessions.set("stalled", session);
 		await tickAfter(watchdog, 1);
 		await tickAfter(watchdog, 5);
 
-		expect(logLinesContaining(warnSpy, "stopped receiving updates")).toHaveLength(2);
+		expect(logLinesContaining(warnSpy, "— disconnecting")).toHaveLength(2);
 	});
 
-	it("ends a stalled session through invalidate and sends no callback of its own", async () => {
+	it("ends a session still stalled five minutes after its stall reconnect through invalidate and sends no callback of its own", async () => {
 		addSession("stalled", 500, 100);
 
 		await tickAfter(watchdog, 0);
 		await tickAfter(watchdog, 5);
+		await tickAfter(watchdog, 1);
+		await tickAfter(watchdog, 4);
+		expect(invalidate).not.toHaveBeenCalled();
+
+		await tickAfter(watchdog, 1);
 
 		expect(invalidate).toHaveBeenCalledTimes(1);
 		expect(invalidate).toHaveBeenCalledWith("stalled", "receiving_updates_stalled", expect.objectContaining({ trigger: "stalled" }));
@@ -509,8 +535,7 @@ describe("TelegramSessionWatchdog stalled sessions", () => {
 	it("ends a stalled session with the stalled reason and trigger and no failing time", async () => {
 		addSession("stalled", 500, 100);
 
-		await tickAfter(watchdog, 0);
-		await tickAfter(watchdog, 5);
+		await stallPastItsReconnect(watchdog);
 
 		const [, reason, endDetails] = invalidate.mock.calls[0];
 		expect(reason).toBe("receiving_updates_stalled");
@@ -522,12 +547,116 @@ describe("TelegramSessionWatchdog stalled sessions", () => {
 		addSession("stalled", 500, 100);
 		notify.mockResolvedValue(false);
 
-		await tickAfter(watchdog, 0);
-		await tickAfter(watchdog, 5);
+		await stallPastItsReconnect(watchdog);
 
 		expect(invalidate).toHaveBeenCalledTimes(1);
 		expect(invalidate).toHaveBeenCalledWith("stalled", "receiving_updates_stalled", expect.objectContaining({ trigger: "stalled" }));
 		expect(notify).not.toHaveBeenCalled();
+	});
+
+	describe("a stalled session whose reconnect pools a fresh client", () => {
+		const unpooledSessionIds = new Set<string>();
+
+		beforeEach(() => {
+			unpooledSessionIds.clear();
+			vi.mocked(TelegramClientService.getPooledSessionIds).mockImplementation(() =>
+				[...sessions.keys()].filter((sessionId) => !unpooledSessionIds.has(sessionId)),
+			);
+			vi.mocked(TelegramClientService.getFromPool).mockImplementation((sessionId: string) =>
+				unpooledSessionIds.has(sessionId) ? undefined : (sessions.get(sessionId)?.client as never),
+			);
+			vi.mocked(TelegramClientService.removeFromPool).mockImplementation((sessionId) => {
+				unpooledSessionIds.add(sessionId);
+				return true;
+			});
+			vi.mocked(TelegramClientService.addToPool).mockImplementation((sessionId) => {
+				unpooledSessionIds.delete(sessionId);
+			});
+		});
+
+		afterEach(() => {
+			vi.mocked(TelegramClientService.addToPool).mockReset();
+			vi.mocked(TelegramClientService.removeFromPool).mockReset();
+		});
+
+		it("pools the session again on the first confirmed stall without ending it or telling Chat-X", async () => {
+			const session = addSession("stalled", 500, 100);
+
+			await tickAfter(watchdog, 0);
+			await tickAfter(watchdog, 5);
+			await flushReconnects();
+
+			expect(session.connect).toHaveBeenCalled();
+			expect(TelegramClientService.addToPool).toHaveBeenCalledWith("stalled", session.client, "user-stalled");
+			expect(TelegramClientService.getPooledSessionIds()).toContain("stalled");
+			expect(invalidate).not.toHaveBeenCalled();
+			expect(notify).not.toHaveBeenCalled();
+			expect(logLinesContaining(warnSpy, "user=user-stalled stopped receiving updates")).toEqual([
+				[expect.stringContaining("because of a stall")],
+			]);
+		});
+
+		it("keeps a session that receives an update after the reconnect and reconnects it again on a later stall", async () => {
+			const session = addSession("recovered", 500, 100);
+
+			await tickAfter(watchdog, 0);
+			await tickAfter(watchdog, 5);
+			session.localPosition = 500;
+			await tickAfter(watchdog, 1);
+			session.localPosition = 501;
+			session.serverPosition = 501;
+			await tickAfter(watchdog, 1);
+			session.serverPosition = 900;
+			await tickAfter(watchdog, 1);
+			await tickAfter(watchdog, 5);
+			await flushReconnects();
+
+			expect(TelegramClientService.removeFromPool).toHaveBeenCalledTimes(2);
+			expect(TelegramClientService.getPooledSessionIds()).toContain("recovered");
+			expect(invalidate).not.toHaveBeenCalled();
+			expect(notify).not.toHaveBeenCalled();
+		});
+
+		it("ends a session whose fresh client starts level with the server but then stalls without receiving an update", async () => {
+			const session = addSession("synced", 500, 100);
+
+			await tickAfter(watchdog, 0);
+			await tickAfter(watchdog, 5);
+			session.localPosition = 500;
+			await tickAfter(watchdog, 1);
+			session.serverPosition = 900;
+			await tickAfter(watchdog, 1);
+			await tickAfter(watchdog, 5);
+
+			expect(TelegramClientService.removeFromPool).toHaveBeenCalledTimes(1);
+			expect(invalidate).toHaveBeenCalledWith("synced", "receiving_updates_stalled", expect.objectContaining({ trigger: "stalled" }));
+		});
+
+		it("reconnects a session again on a later stall when its fresh client had caught up from the stored position before its first check", async () => {
+			const session = addSession("caught-up", 105, 100);
+			storePosition("caught-up", 100);
+
+			await tickAfter(watchdog, 0);
+			await tickAfter(watchdog, 5);
+			session.localPosition = 105;
+			await tickAfter(watchdog, 1);
+			session.serverPosition = 110;
+			await tickAfter(watchdog, 120);
+			await tickAfter(watchdog, 5);
+			await flushReconnects();
+
+			expect(TelegramClientService.removeFromPool).toHaveBeenCalledTimes(2);
+			expect(invalidate).not.toHaveBeenCalled();
+		});
+
+		it("ends a session that is still behind five minutes after the reconnect", async () => {
+			addSession("stuck", 500, 100);
+
+			await stallPastItsReconnect(watchdog);
+
+			expect(invalidate).toHaveBeenCalledTimes(1);
+			expect(invalidate).toHaveBeenCalledWith("stuck", "receiving_updates_stalled", expect.objectContaining({ trigger: "stalled" }));
+		});
 	});
 
 	it("does nothing but log when most sessions are behind", async () => {
@@ -734,6 +863,7 @@ describe("TelegramSessionWatchdog existing behaviour", () => {
 			expect(TelegramClientService.notifySessionEnded).toHaveBeenCalledTimes(1);
 			expect(TelegramClientService.notifySessionEnded).toHaveBeenCalledWith(
 				"ended",
+				1n,
 				"https://example.com/ended",
 				"user-ended",
 				"SESSION_REVOKED",
@@ -782,6 +912,7 @@ describe("TelegramSessionWatchdog existing behaviour", () => {
 
 	it("looks a stalled session up only among active rows", async () => {
 		addSession("stalled", 500, 100);
+		vi.spyOn(UpdatePositionStore, "load").mockResolvedValue(null);
 
 		await tickAfter(watchdog, 0);
 		await tickAfter(watchdog, 5);
@@ -1137,7 +1268,7 @@ describe("TelegramSessionWatchdog tick errors", () => {
 		invalidate.mockRejectedValue(databaseFailure(sessionString));
 		watchdog.start();
 
-		await vi.advanceTimersByTimeAsync(7 * 60_000);
+		await vi.advanceTimersByTimeAsync(13 * 60_000);
 
 		expect(invalidate).toHaveBeenCalled();
 		expect(everythingLogged()).not.toContain(sessionString);
@@ -1418,10 +1549,12 @@ describe("TelegramSessionWatchdog with the real event handler wrapper", () => {
 		});
 	}
 
-	function wireSession(): { invoke: ReturnType<typeof vi.fn> } {
+	function wireSession(reply: () => Promise<unknown> = () => Promise.reject(revoked())): {
+		invoke: ReturnType<typeof vi.fn>;
+	} {
 		const telegramClient = {
 			connected: true,
-			invoke: vi.fn(() => Promise.reject(revoked())),
+			invoke: vi.fn(reply),
 			updateManager: { state: { pts: 100 } },
 			catchUp: vi.fn(),
 		};
@@ -1431,6 +1564,7 @@ describe("TelegramSessionWatchdog with the real event handler wrapper", () => {
 			getClient: () => telegramClient,
 			isConnected: () => true,
 			isConnectionDead: () => false,
+			destroy: vi.fn(async () => {}),
 		} as never);
 		handler = new EventHandler(telegramClient as never, "42", "wired", (kind, error, requestName) =>
 			(TelegramClientService as unknown as {
@@ -1484,6 +1618,26 @@ describe("TelegramSessionWatchdog with the real event handler wrapper", () => {
 			"SESSION_REVOKED",
 			expect.objectContaining({ trigger: "invoke:messages.SendMessage" }),
 		);
+	});
+
+	it("hands a connected session over to the reconnect after two catch-up replies in a row are lost", async () => {
+		const telegramClient = wireSession(() => new Promise(() => {}));
+		const getDifference = () =>
+			new Api.updates.GetDifference({ pts: 100, date: 1, qts: 0 });
+
+		void telegramClient.invoke(getDifference()).catch(() => {});
+		await vi.advanceTimersByTimeAsync(121_000);
+
+		expect(TelegramClientService.removeFromPool).not.toHaveBeenCalled();
+
+		void telegramClient.invoke(getDifference()).catch(() => {});
+		await vi.advanceTimersByTimeAsync(121_000);
+
+		expect(TelegramClientService.removeFromPool).toHaveBeenCalledTimes(1);
+		const pooledClient = TelegramClientService.getFromPool("wired")!;
+		expect(TelegramClientService.removeFromPool).toHaveBeenCalledWith("wired", pooledClient);
+		expect(pooledClient.destroy).toHaveBeenCalledTimes(1);
+		expect(invalidate).not.toHaveBeenCalled();
 	});
 });
 
@@ -1593,12 +1747,7 @@ describe("TelegramSessionWatchdog rate limited probes", () => {
 
 		await runTickAfterSeconds(60);
 
-		expect(invalidate).toHaveBeenCalledTimes(1);
-		expect(invalidate).toHaveBeenCalledWith(
-			"limited",
-			"receiving_updates_stalled",
-			expect.objectContaining({ trigger: "stalled" }),
-		);
+		expectHandedOverToReconnect("limited");
 	});
 
 	it("does not take a rate limit answered during the credential reprobe for a credential error", async () => {
@@ -1970,7 +2119,6 @@ describe("TelegramSessionWatchdog reconnects of sessions missing from the pool",
 
 describe("TelegramSessionWatchdog sessions that cannot reconnect", () => {
 	let watchdog: TelegramSessionWatchdog;
-	let warnSpy: ReturnType<typeof vi.spyOn>;
 	const pooledSessionIds = new Set<string>();
 	const connectBehaviour = new Map<string, () => Promise<void>>();
 
@@ -2003,7 +2151,7 @@ describe("TelegramSessionWatchdog sessions that cannot reconnect", () => {
 	beforeEach(() => {
 		prepareWatchdogEnvironment();
 		watchdog = new TelegramSessionWatchdog();
-		warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+		vi.spyOn(console, "warn").mockImplementation(() => {});
 		vi.spyOn(console, "error").mockImplementation(() => {});
 		pooledSessionIds.clear();
 		connectBehaviour.clear();
@@ -2030,18 +2178,14 @@ describe("TelegramSessionWatchdog sessions that cannot reconnect", () => {
 		vi.restoreAllMocks();
 	});
 
-	it("ends the one session that keeps failing after its third attempt, with the system code of the last error", async () => {
+	it("keeps a session failing for just under 24 hours and ends it at the first failed attempt at 24 hours, with the system code of the last error", async () => {
 		for (const sessionId of ["healthy-1", "healthy-2", "healthy-3", "healthy-4"]) addPooledSession(sessionId);
 		const lastError = refusedConnection();
 		addMissingSession("missing", lastError);
 		const clockStart = Date.now();
 
 		await tickNow();
-		await tickEveryMinute(2);
-
-		expect(invalidate).not.toHaveBeenCalled();
-
-		await tickEveryMinute(1);
+		await tickEveryMinute(24 * 60 - 1);
 
 		expect(invalidate).not.toHaveBeenCalled();
 
@@ -2055,37 +2199,6 @@ describe("TelegramSessionWatchdog sessions that cannot reconnect", () => {
 		});
 	});
 
-	it("keeps a session that failed twice in under three minutes", async () => {
-		addPooledSession("healthy");
-		addMissingSession("missing");
-
-		await tickNow();
-		await tickEveryMinute(1);
-		await vi.advanceTimersByTimeAsync(100_000);
-		await tickNow();
-
-		expect(invalidate).not.toHaveBeenCalled();
-	});
-
-	it("keeps a session whose one attempt hung for more than three minutes before it failed", async () => {
-		addPooledSession("healthy");
-		addSession("missing", 100, 100);
-		let failAttempt: (error: Error) => void = () => {};
-		connectBehaviour.set(
-			"missing",
-			() => new Promise((_resolve, reject) => {
-				failAttempt = reject;
-			}),
-		);
-
-		await tickNow();
-		await vi.advanceTimersByTimeAsync(4 * 60_000);
-		failAttempt(refusedConnection());
-		await vi.advanceTimersByTimeAsync(0);
-
-		expect(invalidate).not.toHaveBeenCalled();
-	});
-
 	it.each([
 		["Connection to 149.154.167.91:443/TCPFull timed out after 10s", undefined, "connect_timeout"],
 		["boom", undefined, "unreachable"],
@@ -2095,61 +2208,14 @@ describe("TelegramSessionWatchdog sessions that cannot reconnect", () => {
 		addMissingSession("missing", Object.assign(new Error(message), code ? { code } : {}));
 
 		await tickNow();
-		await tickEveryMinute(3);
-
-		expect(invalidate).not.toHaveBeenCalled();
-
-		await tickEveryMinute(1);
+		await vi.advanceTimersByTimeAsync(24 * 60 * 60_000);
+		await tickNow();
 
 		expect(invalidate).toHaveBeenCalledTimes(1);
 		expect(invalidate).toHaveBeenCalledWith("missing", expectedReason, expect.objectContaining({ trigger: "reconnect" }));
 	});
 
-	it("ends nobody when every active session fails to reconnect, however long it lasts", async () => {
-		for (const sessionId of ["one", "two", "three"]) addMissingSession(sessionId);
-
-		await tickNow();
-		await tickEveryMinute(10);
-
-		expect(invalidate).not.toHaveBeenCalled();
-	});
-
-	it("starts the clock of the one session still failing when the others recover, without counting the time before", async () => {
-		for (const sessionId of ["one", "two", "three"]) addMissingSession(sessionId);
-
-		await tickNow();
-		await tickEveryMinute(10);
-		connectBehaviour.set("one", () => Promise.resolve());
-		connectBehaviour.set("two", () => Promise.resolve());
-		await tickEveryMinute(1);
-
-		expect(invalidate).not.toHaveBeenCalled();
-
-		await tickEveryMinute(6);
-
-		expect(invalidate).not.toHaveBeenCalled();
-
-		await tickEveryMinute(1);
-
-		expect(invalidate).toHaveBeenCalledTimes(1);
-		expect(invalidate).toHaveBeenCalledWith("three", "ECONNREFUSED", expect.objectContaining({ trigger: "reconnect" }));
-	});
-
-	it("ends nobody when more than half of the active sessions fail to reconnect and says so in one log line", async () => {
-		addPooledSession("healthy-1");
-		addPooledSession("healthy-2");
-		for (const sessionId of ["one", "two", "three"]) addMissingSession(sessionId);
-
-		await tickNow();
-		await tickEveryMinute(9);
-
-		expect(invalidate).not.toHaveBeenCalled();
-		expect(
-			warnSpy.mock.calls.filter(([line]) => String(line).includes("failed to reconnect")),
-		).toHaveLength(1);
-	});
-
-	it("starts a new three minute clock after a reconnect succeeded", async () => {
+	it("starts a new 24 hour clock after a reconnect succeeded", async () => {
 		addPooledSession("healthy");
 		addMissingSession("missing");
 
@@ -2161,10 +2227,13 @@ describe("TelegramSessionWatchdog sessions that cannot reconnect", () => {
 
 		pooledSessionIds.delete("missing");
 		connectBehaviour.set("missing", () => Promise.reject(refusedConnection()));
-		await tickEveryMinute(4);
+		await tickEveryMinute(1);
+		await vi.advanceTimersByTimeAsync((24 * 60 - 5) * 60_000);
+		await tickNow();
 		expect(invalidate).not.toHaveBeenCalled();
 
-		await tickEveryMinute(2);
+		await vi.advanceTimersByTimeAsync(5 * 60_000);
+		await tickNow();
 
 		expect(invalidate).toHaveBeenCalledTimes(1);
 	});
@@ -2179,9 +2248,16 @@ describe("TelegramSessionWatchdog sessions that cannot reconnect", () => {
 		const [removedRow] = sessionRows.splice(rowIndex, 1);
 		await tickEveryMinute(5);
 		sessionRows.push(removedRow);
-		await tickEveryMinute(2);
+		await tickEveryMinute(1);
+		await vi.advanceTimersByTimeAsync((24 * 60 - 5) * 60_000);
+		await tickNow();
 
 		expect(invalidate).not.toHaveBeenCalled();
+
+		await vi.advanceTimersByTimeAsync(5 * 60_000);
+		await tickNow();
+
+		expect(invalidate).toHaveBeenCalledTimes(1);
 	});
 
 	it("never ends a session whose reconnect keeps answering with a rate limit and does not try again before the time is over", async () => {
@@ -2219,6 +2295,8 @@ describe("TelegramSessionWatchdog sessions that cannot reconnect", () => {
 
 		await tickNow();
 		await tickEveryMinute(4);
+		await vi.advanceTimersByTimeAsync(24 * 60 * 60_000);
+		await tickNow();
 
 		const reasons = notify.mock.calls.map(([, , , , , reason]) => String(reason));
 		expect(invalidate).toHaveBeenCalledTimes(1);
@@ -2234,7 +2312,8 @@ describe("TelegramSessionWatchdog sessions that cannot reconnect", () => {
 
 		expect(invalidate).not.toHaveBeenCalled();
 
-		await tickEveryMinute(1);
+		await vi.advanceTimersByTimeAsync(24 * 60 * 60_000);
+		await tickNow();
 
 		expect(invalidate).toHaveBeenCalledTimes(1);
 		const reasons = new Set(notify.mock.calls.map(([, , , , , reason]) => String(reason)));
@@ -2559,50 +2638,37 @@ describe("TelegramSessionWatchdog in-place reconnects", () => {
 			expect(dead.connect).toHaveBeenCalledTimes(2);
 		});
 
-		it("is attempted at minute 0, 2 and 4, kept after two failures, and ended with the reason of the last error after the third", async () => {
+		it("is attempted at minute 0, 2, 4, 8, 15, 30, 60 and 90 while its connect keeps failing, and kept", async () => {
 			const dead = addDeadSession("dead");
 			failToConnect(dead);
 			addHealthySessions(2);
+			const attemptMinutes: number[] = [];
 
 			await tickNow();
-			await tickEveryMinute(3);
+			if (dead.connect.mock.calls.length === 1) attemptMinutes.push(0);
+			for (let minute = 1; minute <= 90; minute++) {
+				const attemptsBefore = dead.connect.mock.calls.length;
+				await tickEveryMinute(1);
+				if (dead.connect.mock.calls.length > attemptsBefore) attemptMinutes.push(minute);
+			}
 
-			expect(dead.connect).toHaveBeenCalledTimes(2);
+			expect(attemptMinutes).toEqual([0, 2, 4, 8, 15, 30, 60, 90]);
 			expect(invalidate).not.toHaveBeenCalled();
-
-			await tickEveryMinute(1);
-
-			expect(dead.connect).toHaveBeenCalledTimes(3);
-			expect(invalidate).toHaveBeenCalledTimes(1);
-			expect(invalidate).toHaveBeenCalledWith(
-				"dead",
-				"ECONNREFUSED",
-				expect.objectContaining({ trigger: "reconnect" }),
-			);
 			expect(reconnectFailedNotices("dead")).toHaveLength(1);
 		});
 
-		it("is ended exactly after the third failed attempt, each connecting the same pooled client in place", async () => {
+		it("connects the same pooled client in place at each failed attempt", async () => {
 			const dead = addDeadSession("dead");
 			failToConnect(dead);
 			addHealthySessions(2);
 
 			await tickNow();
-			await tickEveryMinute(2);
+			await tickEveryMinute(8);
 
-			expect(dead.connect).toHaveBeenCalledTimes(2);
-			expect(invalidate).not.toHaveBeenCalled();
-
-			await tickEveryMinute(1);
-
-			expect(invalidate).not.toHaveBeenCalled();
-
-			await tickEveryMinute(1);
-
-			expect(dead.connect).toHaveBeenCalledTimes(3);
+			expect(dead.connect).toHaveBeenCalledTimes(4);
 			expect(TelegramClientService.create).not.toHaveBeenCalled();
 			expect(TelegramClientService.removeFromPool).not.toHaveBeenCalled();
-			expect(invalidate).toHaveBeenCalledTimes(1);
+			expect(invalidate).not.toHaveBeenCalled();
 		});
 
 		it("keeps a pooled session whose in-place connect failed in the pool across ticks and connects it again in place at minute 2", async () => {
@@ -2656,7 +2722,7 @@ describe("TelegramSessionWatchdog in-place reconnects", () => {
 			await tickEveryMinute(2);
 
 			expect(fading.connect).toHaveBeenCalledTimes(3);
-			expect(invalidate).toHaveBeenCalledTimes(1);
+			expect(invalidate).not.toHaveBeenCalled();
 		});
 
 		it("starts an attempt at minute 2 and 4 although the ticks before it took time to answer", async () => {
@@ -2687,7 +2753,6 @@ describe("TelegramSessionWatchdog in-place reconnects", () => {
 			await tickEveryMinute(1);
 
 			expect(dead.connect).toHaveBeenCalledTimes(3);
-			expect(invalidate).toHaveBeenCalledTimes(1);
 		});
 
 		it("reports the probe error of a failed attempt although a new tick cleared the recorded errors while the client was closing", async () => {
@@ -2745,9 +2810,14 @@ describe("TelegramSessionWatchdog in-place reconnects", () => {
 			expect(invalidate).not.toHaveBeenCalled();
 
 			await tickEveryMinute(2);
+			await tickEveryMinute(3);
 
 			expect(dead.connect).toHaveBeenCalledTimes(3);
-			expect(invalidate).toHaveBeenCalledTimes(1);
+
+			await tickEveryMinute(1);
+
+			expect(dead.connect).toHaveBeenCalledTimes(4);
+			expect(invalidate).not.toHaveBeenCalled();
 		});
 
 		it("ends the session at once when the connect answers with a logged out error", async () => {
@@ -2936,7 +3006,7 @@ describe("TelegramSessionWatchdog in-place reconnects", () => {
 			return session;
 		}
 
-		it("is closed without being ended after three minutes and three probes, and goes through the reconnect attempts counted from one", async () => {
+		it("is closed without being ended after three minutes and three probes, and goes through the reconnect schedule counted from one", async () => {
 			const unanswered = addUnansweredSession("unanswered");
 			addHealthySessions(2);
 
@@ -2955,15 +3025,143 @@ describe("TelegramSessionWatchdog in-place reconnects", () => {
 			expect(createCallsOf("unanswered")).toBe(2);
 			expect(invalidate).not.toHaveBeenCalled();
 
-			await tickEveryMinute(2);
+			await tickEveryMinute(4);
 
 			expect(createCallsOf("unanswered")).toBe(3);
+
+			await tickEveryMinute(1);
+
+			expect(createCallsOf("unanswered")).toBe(4);
+			expect(invalidate).not.toHaveBeenCalled();
+		});
+	});
+
+	describe("a connected session that reports lost catch-up replies", () => {
+		async function reportLostCatchUps(sessionId: string): Promise<void> {
+			await (watchdog as unknown as {
+				handleReportedProblem: (sessionId: string, kind: string, error: unknown, requestName: string) => Promise<void>;
+			}).handleReportedProblem(
+				sessionId,
+				"catch_up_lost",
+				new Error("Catch-up reply lost 2 times in a row"),
+				"updates.GetDifference",
+			);
+		}
+
+		it("is closed and taken out of the pool with a log line, and the next tick connects a new client and pools it", async () => {
+			const lossy = addPooledSession("lossy");
+			addHealthySessions(2);
+
+			await reportLostCatchUps("lossy");
+
+			expectHandedOverToReconnect("lossy");
+			expect(pooledSessionIds.has("lossy")).toBe(false);
+			expect(console.warn).toHaveBeenCalledWith(
+				`[Watchdog] Session=${TelegramUtils.hashSession("lossy").slice(0, 12)} lost 2 catch-up replies in a row — rebuilding the connection`,
+			);
+			expect(createCallsOf("lossy")).toBe(0);
+
+			await tickNow();
+
+			expect(createCallsOf("lossy")).toBe(1);
+			expect(lossy.connect).toHaveBeenCalledTimes(1);
+			expect(TelegramClientService.addToPool).toHaveBeenCalledWith("lossy", lossy.client, "user-lossy");
+			expect(invalidate).not.toHaveBeenCalled();
+		});
+
+		it("is not rebuilt a second time when the new client loses its replies too, but ended by the stall check", async () => {
+			const lossy = addPooledSession("lossy");
+			lossy.serverPosition = 500;
+			storePosition("lossy", 100);
+			addHealthySessions(2);
+
+			await tickNow();
+			await tickEveryMinute(4);
+			await reportLostCatchUps("lossy");
+			await tickNow();
+			expect(pooledSessionIds.has("lossy")).toBe(true);
+
+			await tickEveryMinute(4);
+			await reportLostCatchUps("lossy");
+
+			expect(createCallsOf("lossy")).toBe(1);
+			expect(TelegramClientService.removeFromPool).toHaveBeenCalledTimes(1);
+			expect(invalidate).not.toHaveBeenCalled();
+
+			await tickEveryMinute(2);
+
+			expect(createCallsOf("lossy")).toBe(1);
 			expect(invalidate).toHaveBeenCalledTimes(1);
 			expect(invalidate).toHaveBeenCalledWith(
-				"unanswered",
-				"ECONNREFUSED",
-				expect.objectContaining({ trigger: "reconnect" }),
+				"lossy",
+				"receiving_updates_stalled",
+				expect.objectContaining({ trigger: "stalled" }),
 			);
+		});
+
+		it("is neither rebuilt again nor ended when its position is level and only a supergroup's replies keep getting lost", async () => {
+			addPooledSession("lossy");
+			storePosition("lossy", 100);
+			addHealthySessions(2);
+
+			for (let round = 0; round < 4; round++) {
+				await reportLostCatchUps("lossy");
+				await tickNow();
+				await tickEveryMinute(4);
+			}
+
+			expect(createCallsOf("lossy")).toBe(1);
+			expect(invalidate).not.toHaveBeenCalled();
+		});
+
+		it("is reconnected, not ended, on a stall hours after the new client had caught up before its first check", async () => {
+			const lossy = addPooledSession("lossy");
+			lossy.serverPosition = 105;
+			storePosition("lossy", 100);
+			addHealthySessions(2);
+
+			await reportLostCatchUps("lossy");
+			await tickNow();
+			lossy.localPosition = 105;
+			await tickEveryMinute(120);
+			lossy.serverPosition = 110;
+			await tickEveryMinute(7);
+
+			expect(createCallsOf("lossy")).toBe(2);
+			expect(invalidate).not.toHaveBeenCalled();
+		});
+
+		it("is left alone while it is being reconnected", async () => {
+			const reconnecting = addDeadSession("reconnecting");
+			connectNeverSettles(reconnecting);
+			addHealthySessions(2);
+			await tickNow();
+
+			await reportLostCatchUps("reconnecting");
+
+			expect(TelegramClientService.removeFromPool).not.toHaveBeenCalled();
+			expect(reconnecting.destroy).not.toHaveBeenCalled();
+		});
+
+		it("is attempted at minute 0, 2, 4 and 8 when the new client fails to connect, and is not ended", async () => {
+			const lossy = addPooledSession("lossy");
+			failToConnect(lossy);
+			addHealthySessions(2);
+			const attemptMinutes: number[] = [];
+
+			await reportLostCatchUps("lossy");
+			await tickNow();
+			if (createCallsOf("lossy") === 1) attemptMinutes.push(0);
+			expect(reconnectingNotices("lossy")).toHaveLength(0);
+			expect(reconnectFailedNotices("lossy")).toHaveLength(1);
+			for (let minute = 1; minute <= 8; minute++) {
+				const attemptsBefore = createCallsOf("lossy");
+				await tickEveryMinute(1);
+				if (createCallsOf("lossy") > attemptsBefore) attemptMinutes.push(minute);
+			}
+
+			expect(attemptMinutes).toEqual([0, 2, 4, 8]);
+			expect(invalidate).not.toHaveBeenCalled();
 		});
 	});
 
@@ -2984,11 +3182,14 @@ describe("TelegramSessionWatchdog in-place reconnects", () => {
 			expect(reconnectFailedNotices("down")).toHaveLength(1);
 			expect(invalidate).not.toHaveBeenCalled();
 
-			await tickEveryMinute(2);
-			await tickEveryMinute(2);
+			await tickEveryMinute(7);
 
 			expect(createCallsOf("down")).toBe(3);
-			expect(invalidate).toHaveBeenCalledTimes(1);
+
+			await tickEveryMinute(1);
+
+			expect(createCallsOf("down")).toBe(4);
+			expect(invalidate).not.toHaveBeenCalled();
 		});
 
 		it("counts a connect that fails as one failed attempt and adds nothing to the pool", async () => {
@@ -3005,11 +3206,31 @@ describe("TelegramSessionWatchdog in-place reconnects", () => {
 			expect(pooledSessionIds.has("down")).toBe(false);
 			expect(invalidate).not.toHaveBeenCalled();
 
-			await tickEveryMinute(2);
-			await tickEveryMinute(2);
+			await tickEveryMinute(7);
 
 			expect(createCallsOf("down")).toBe(3);
-			expect(invalidate).toHaveBeenCalledTimes(1);
+
+			await tickEveryMinute(1);
+
+			expect(createCallsOf("down")).toBe(4);
+			expect(invalidate).not.toHaveBeenCalled();
+		});
+
+		it("is kept and connected again when its attempts fail for 30 minutes and then succeed", async () => {
+			const down = addUnpooledSession("down");
+			addHealthySessions(2);
+
+			await tickNow();
+			await tickEveryMinute(30);
+			down.connect.mockImplementation(async () => {
+				down.connected = true;
+			});
+			await tickEveryMinute(31);
+
+			expect(invalidate).not.toHaveBeenCalled();
+			expect(pooledSessionIds.has("down")).toBe(true);
+			expect(reconnectedNotices()).toHaveLength(1);
+			expect(reconnectedNotices()[0][2]).toBe("down");
 		});
 
 		it("counts a probe that is rate limited after the connect as reconnected, and tells Chat-X when the row has a mark", async () => {
@@ -3271,6 +3492,20 @@ describe("TelegramSessionWatchdog in-place reconnects", () => {
 			}
 		});
 
+		it("is still reported as reconnecting at minute 20 while its reconnect keeps failing", async () => {
+			invalidate.mockImplementation(async (sessionId) => {
+				rowOf(sessionId).status = "disconnecting";
+				return true;
+			});
+			addUnpooledSession("down");
+			addHealthySessions(2);
+
+			await vi.advanceTimersByTimeAsync(20 * MINUTE_MS);
+
+			expect(createCallsOf("down")).toBeGreaterThan(3);
+			expect(isReconnecting("down")).toBe(true);
+		});
+
 		it("is reported as reconnecting while it waits in the queue for a free slot", async () => {
 			addQueuedSessions();
 
@@ -3306,89 +3541,27 @@ describe("TelegramSessionWatchdog in-place reconnects", () => {
 	});
 
 	describe("when more than half of the active sessions are not connected", () => {
-		it("ends nobody and counts nothing, keeps attempting every two minutes and tells Chat-X once per session", async () => {
+		it("attempts on the same schedule, ends nobody before 24 hours and tells Chat-X once per session", async () => {
 			addHealthySessions(4);
 			for (let index = 0; index < 6; index++) addUnpooledSession(`down-${index}`);
 
 			await tickNow();
-			await tickEveryMinute(10);
+			await tickEveryMinute(30);
 
-			expect(invalidate).not.toHaveBeenCalled();
 			for (let index = 0; index < 6; index++) {
 				expect(createCallsOf(`down-${index}`)).toBe(6);
 			}
+
+			await vi.advanceTimersByTimeAsync((24 * 60 - 31) * MINUTE_MS);
+			await tickNow();
+
+			expect(invalidate).not.toHaveBeenCalled();
 			expect(reconnectFailedNotices()).toHaveLength(6);
-		});
-
-		it("counts the sessions that are not connected, not the ones that failed so far: 130 of 250 not connected ends nobody although few attempts finished", async () => {
-			for (let index = 0; index < 130; index++) {
-				addUnpooledSession(
-					`down-${index}`,
-					() =>
-						new Promise((_resolve, reject) => {
-							setTimeout(() => reject(refusedConnection()), 25_000);
-						}),
-				);
-			}
-			addHealthySessions(120);
-
-			await tickNow();
-			await tickEveryMinute(7);
-
-			expect(invalidate).not.toHaveBeenCalled();
-		});
-
-		it("retries each of 50 sessions the full three times when they are fewer than half of 200, although the queue stretches the time", async () => {
-			invalidate.mockImplementation(async (sessionId) => {
-				rowOf(sessionId).status = "disconnecting";
-				return true;
-			});
-			for (let index = 0; index < 50; index++) {
-				addUnpooledSession(
-					`down-${index}`,
-					() =>
-						new Promise((_resolve, reject) => {
-							setTimeout(() => reject(refusedConnection()), 25_000);
-						}),
-				);
-			}
-			addHealthySessions(150);
-
-			await tickNow();
-			await tickEveryMinute(3);
-
-			expect(invalidate).not.toHaveBeenCalled();
-
-			await tickEveryMinute(14);
-
-			expect(invalidate).toHaveBeenCalledTimes(50);
-			for (let index = 0; index < 50; index++) {
-				expect(createCallsOf(`down-${index}`)).toBe(3);
-			}
-		});
-
-		it("counts and ends as usual when 30 of 100 are not connected, at the third failed attempt", async () => {
-			for (let index = 0; index < 30; index++) addUnpooledSession(`down-${index}`);
-			addHealthySessions(70);
-
-			await tickNow();
-			await tickEveryMinute(3);
-
-			expect(invalidate).not.toHaveBeenCalled();
-
-			await tickEveryMinute(1);
-
-			expect(invalidate).toHaveBeenCalledTimes(30);
-			expect(invalidate).toHaveBeenCalledWith(
-				"down-0",
-				"ECONNREFUSED",
-				expect.objectContaining({ trigger: "reconnect" }),
-			);
 		});
 	});
 
 	describe("a reconnect attempt that outlasts its deadline", () => {
-		it("counts a connect that never settles as a failed attempt after 45 seconds, and ends the session after the third such attempt with the timeout reason", async () => {
+		it("counts a connect that never settles as a failed attempt after 45 seconds, and ends the session at the first such attempt after 24 hours with the timeout reason", async () => {
 			const dead = addDeadSession("dead");
 			connectNeverSettles(dead);
 			addHealthySessions(2);
@@ -3409,7 +3582,8 @@ describe("TelegramSessionWatchdog in-place reconnects", () => {
 			expect(createCallsOf("dead")).toBe(1);
 			expect(invalidate).not.toHaveBeenCalled();
 
-			await tickEveryMinute(2);
+			await vi.advanceTimersByTimeAsync(24 * 60 * MINUTE_MS);
+			await tickNow();
 			await vi.advanceTimersByTimeAsync(45_000);
 
 			expect(createCallsOf("dead")).toBe(2);
@@ -3484,12 +3658,6 @@ describe("TelegramSessionWatchdog in-place reconnects", () => {
 				expect(createdClient.connect).toHaveBeenCalledTimes(1);
 				expect(createdClient.destroy).toHaveBeenCalledTimes(1);
 			}
-			expect(invalidate).toHaveBeenCalledTimes(1);
-			expect(invalidate).toHaveBeenCalledWith(
-				"down",
-				"connect_timeout",
-				expect.objectContaining({ trigger: "reconnect" }),
-			);
 		});
 
 		it("connects the created client again for each credential retry and destroys it once, keeping the Telegram code as the reason", async () => {

@@ -7,10 +7,12 @@ import { DatabaseClient } from "../database/DatabaseClient";
 import { SessionStatus } from "../database/constants/SessionStatus";
 import { TelegramClientInterface } from "./interface/Telegram";
 import { SessionCallbackService } from "../services/SessionCallbackService";
+import { DeliveryDispatcher } from "../services/DeliveryDispatcher";
 import { SessionDisconnectReason } from "./SessionDisconnectReason";
-import { messages, telegramSessions, tenantMessageState } from "../database/schema";
+import { telegramSessions, tenantMessageState } from "../database/schema";
 import { TelegramUtils, type SessionProblemKind } from "./TelegramUtils";
 import { TelegramLogger } from "./TelegramLogger";
+import { UpdatePositionStore, type UpdateManagerInternals } from "./UpdatePositionStore";
 
 const LOGOUT_DEADLINE_MS = 10_000;
 
@@ -75,7 +77,7 @@ export class TelegramClientService implements TelegramClientInterface {
 			{
 				// Keep the transport-level connect loop short: the watchdog owns
 				// the retry cadence (it reconnects sessions that are not connected
-				// every two minutes and caps credential retries), so a failed
+				// with growing delays and caps credential retries), so a failed
 				// connect should surface quickly instead of blocking a tick for
 				// 10 × 2s.
 				connectionRetries: 2,
@@ -152,6 +154,10 @@ export class TelegramClientService implements TelegramClientInterface {
 		}
 	}
 
+	static fetchSupergroupDifferences(sessionId: string): void {
+		TelegramClientService.eventHandlers.get(sessionId)?.fetchSupergroupDifferences();
+	}
+
 	static hasEnded(sessionId: string): boolean {
 		return TelegramClientService.endedSessionIds.has(sessionId);
 	}
@@ -206,10 +212,12 @@ export class TelegramClientService implements TelegramClientInterface {
 
 	/**
 	 * Ends an active session: marks its row `disconnecting` with the reason,
-	 * takes it out of the pool, tells Chat-X once, then logs out from Telegram
-	 * (only when it was pooled), closes the client and deletes its queued
-	 * messages. The row is kept and becomes `disconnected` when Chat-X accepts
-	 * the callback; until then the watchdog sends the callback again.
+	 * takes it out of the pool, delivers its undelivered messages and then
+	 * tells Chat-X once, then logs out from Telegram (only when it was pooled,
+	 * and Chat-X accepted the notice or the reason is `logout`) and closes the
+	 * client. The row and its undelivered messages are kept; the row becomes
+	 * `disconnected` when Chat-X accepts the end notice, and until then the
+	 * watchdog tries the delivery and the notice again.
 	 *
 	 * Returns `false` if no active session matches on this server, so callers
 	 * can distinguish between a valid end and an invalid/foreign/ended session.
@@ -256,9 +264,11 @@ export class TelegramClientService implements TelegramClientInterface {
 		const pooledClient = TelegramClientService.pool.get(sessionId);
 		if (pooledClient) TelegramClientService.removeFromPool(sessionId, pooledClient);
 
+		let accepted = false;
 		try {
-			await TelegramClientService.notifySessionEnded(
+			accepted = await TelegramClientService.notifySessionEnded(
 				sessionId,
+				endedRow.id,
 				endedRow.callback_url,
 				endedRow.telegram_user_id,
 				reason,
@@ -270,15 +280,21 @@ export class TelegramClientService implements TelegramClientInterface {
 		}
 
 		if (pooledClient) {
-			try {
-				await TelegramUtils.withTimeout(
-					pooledClient.getClient().invoke(new Api.auth.LogOut()),
-					LOGOUT_DEADLINE_MS,
-					"logout timed out",
-				);
-			} catch (error) {
+			if (accepted || reason === SessionDisconnectReason.LOGOUT) {
+				try {
+					await TelegramUtils.withTimeout(
+						pooledClient.getClient().invoke(new Api.auth.LogOut()),
+						LOGOUT_DEADLINE_MS,
+						"logout timed out",
+					);
+				} catch (error) {
+					console.warn(
+						`[Session] Logout not confirmed for user ${endedRow.telegram_user_id}: ${error instanceof Error ? error.message : error}`,
+					);
+				}
+			} else {
 				console.warn(
-					`[Session] Logout not confirmed for user ${endedRow.telegram_user_id}: ${error instanceof Error ? error.message : error}`,
+					`[Session] Logout skipped for user ${endedRow.telegram_user_id}: Chat-X did not accept the end notice`,
 				);
 			}
 			pooledClient.destroy().catch((error) => {
@@ -288,9 +304,6 @@ export class TelegramClientService implements TelegramClientInterface {
 			});
 		}
 
-		await db.execute((database) =>
-			database.delete(messages).where(eq(messages.session_id, endedRow.id)),
-		);
 		await db.execute((database) =>
 			database
 				.delete(tenantMessageState)
@@ -302,10 +315,18 @@ export class TelegramClientService implements TelegramClientInterface {
 
 	static async notifySessionEnded(
 		sessionId: string,
+		sessionRowId: bigint,
 		callbackUrl: string,
 		telegramUserId: string,
 		reason: string,
 	): Promise<boolean> {
+		// echo-hub drops messages of a channel the end notice has disconnected.
+		if (callbackUrl && !(await DeliveryDispatcher.flush(sessionRowId, callbackUrl))) {
+			console.warn(
+				`[Session] End notice for session id=${sessionRowId} waits for its undelivered messages`,
+			);
+			return false;
+		}
 		const userLoggedOut = reason === SessionDisconnectReason.LOGOUT;
 		const accepted = callbackUrl
 			? await SessionCallbackService.notify(
@@ -383,6 +404,12 @@ export class TelegramClientService implements TelegramClientInterface {
 		);
 	}
 
+	static async drainAll(): Promise<void> {
+		await Promise.all(
+			[...TelegramClientService.eventHandlers.values()].map((handler) => handler.drain()),
+		);
+	}
+
 	// ── Static: Private Helpers ────────────────────────────────────────
 
 	private static startEventHandler(
@@ -420,6 +447,12 @@ export class TelegramClientService implements TelegramClientInterface {
 	// ── Instance Methods ───────────────────────────────────────────────
 
 	async connect(): Promise<void> {
+		const updateManager = this.client.updateManager as unknown as UpdateManagerInternals;
+		// A client holding no position asks Telegram for the current one on connect and skips the gap since the last client.
+		if (!updateManager.state) {
+			const position = await UpdatePositionStore.load(this.sessionId);
+			if (position) UpdatePositionStore.seed(updateManager, position);
+		}
 		await this.client.connect();
 	}
 
