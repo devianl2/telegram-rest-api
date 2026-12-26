@@ -20,6 +20,8 @@ const CATCH_UP_DEADLINE_MS = 120_000;
 // Must stay above the 60s rate limit wait that the library sleeps through before it retries a call.
 const READ_PARTICIPANTS_DEADLINE_MS = 120_000;
 const DIALOG_RELOAD_INTERVAL_MS = 10 * 60_000;
+// One request per tracked supergroup each time, so reconnects of a flapping connection share one round.
+const RECONNECT_FETCH_DELAY_MS = 30_000;
 const LOST_REPLY_LOG_INTERVAL_MS = 10 * 60_000;
 const DIALOG_LIMIT = 100;
 
@@ -132,6 +134,8 @@ export class EventHandler {
 	private saveAgain = false;
 	private stopped = false;
 	private consecutiveLostCatchUps = 0;
+	private connection: unknown;
+	private reconnectFetchTimer: ReturnType<typeof setTimeout> | undefined;
 
 	constructor(
 		client: TelegramClient,
@@ -154,6 +158,7 @@ export class EventHandler {
 			this.handleRawUpdate(update);
 		};
 
+		this.connection = this.client._sender?._connection;
 		this.client.addEventHandler(this.rawHandler, new Raw({}));
 		this.limitCatchUpDuration();
 		this.reloadDialogsForUnknownSupergroup();
@@ -183,14 +188,28 @@ export class EventHandler {
 
 	/** The library's connect and catchUp leave supergroups out; a gap there would wait for the group's next update. */
 	fetchSupergroupDifferences(): void {
+		clearTimeout(this.reconnectFetchTimer);
+		this.reconnectFetchTimer = undefined;
 		const updateManager = this.updateManager();
 		for (const channelId of updateManager.channels.keys()) {
 			void updateManager.fetchChannelDifference(channelId);
 		}
 	}
 
+	/** The library also reports "connected" after every ping; only a reconnect gives the sender a new connection. */
+	private fetchDifferencesAfterReconnect(): void {
+		const connection = this.client._sender?._connection;
+		if (connection === this.connection) return;
+		this.connection = connection;
+		this.reconnectFetchTimer ??= setTimeout(
+			() => this.fetchSupergroupDifferences(),
+			RECONNECT_FETCH_DELAY_MS,
+		);
+	}
+
 	stop(): void {
 		this.stopped = true;
+		clearTimeout(this.reconnectFetchTimer);
 		if (this.rawHandler) {
 			this.client.removeEventHandler(this.rawHandler, new Raw({}));
 			this.rawHandler = null;
@@ -584,6 +603,13 @@ export class EventHandler {
 	}
 
 	private handleRawUpdate(update: Api.TypeUpdate): void {
+		if (
+			update instanceof UpdateConnectionState &&
+			update.state === UpdateConnectionState.connected
+		) {
+			this.fetchDifferencesAfterReconnect();
+		}
+
 		if (
 			update instanceof Api.UpdateUserTyping ||
 			update instanceof Api.UpdateChatUserTyping ||

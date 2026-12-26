@@ -2,6 +2,7 @@ import bigInt from "big-integer";
 import Fastify from "fastify";
 import { createHash } from "node:crypto";
 import { Api, errors, TelegramClient } from "teleproto";
+import { MTProtoSender } from "teleproto/network";
 import { LogLevel } from "teleproto/extensions/Logger";
 import { StringSession } from "teleproto/sessions";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -1764,6 +1765,58 @@ describe("update position", () => {
 			const pooled = TelegramClientService.getFromPool("");
 			if (pooled) TelegramClientService.removeFromPool("", pooled);
 			vi.unstubAllEnvs();
+		}
+	});
+
+	it("fetches each tracked supergroup's difference once after the library reconnected by itself, however often the connection flaps, and never for a ping", async () => {
+		vi.useFakeTimers();
+		vi.spyOn(console, "log").mockImplementation(() => {});
+		vi.spyOn(console, "warn").mockImplementation(() => {});
+		// Only the socket and the replies are faked; the library's own reconnect and ping loop run.
+		const answer = (request: unknown): unknown =>
+			request instanceof Api.updates.GetState
+				? new Api.updates.State({ pts: 100, qts: 0, date: 1, seq: 0, unreadCount: 0 })
+				: emptyDialogs;
+		const senderPrototype = MTProtoSender.prototype as unknown as {
+			_connect: () => Promise<void>;
+			send: (request: unknown) => Promise<unknown>;
+			addStateToQueue: (state: { request: unknown; resolve: (value: unknown) => void }) => void;
+		};
+		const connect = vi.spyOn(senderPrototype, "_connect").mockImplementation(async function (this: unknown) {
+			(this as { _lifecycle: string })._lifecycle = "connected";
+		});
+		vi.spyOn(senderPrototype, "send").mockResolvedValue(undefined);
+		vi.spyOn(senderPrototype, "addStateToQueue").mockImplementation((state) => state.resolve(answer(state.request)));
+
+		const client = new TelegramClient(new StringSession(""), 1, "hash", {});
+		client.setLogLevel(LogLevel.NONE);
+		await client.connect();
+		const handler = await startHandler(client);
+		const updateManager = client.updateManager as unknown as UpdateManagerInternals;
+		updateManager.getOrCreateChannel("1234567890").pts.init(70);
+		const fetchChannelDifference = vi
+			.spyOn(updateManager, "fetchChannelDifference")
+			.mockResolvedValue(undefined);
+		const dropConnection = async () => {
+			(client as unknown as { _sender: { reconnect: () => void } })._sender.reconnect();
+			await vi.advanceTimersByTimeAsync(6_000);
+		};
+
+		try {
+			await vi.advanceTimersByTimeAsync(120_000);
+			expect(fetchChannelDifference).not.toHaveBeenCalled();
+
+			for (let drop = 0; drop < 3; drop++) await dropConnection();
+			await vi.advanceTimersByTimeAsync(60_000);
+			expect(connect).toHaveBeenCalledTimes(4);
+			expect(fetchChannelDifference.mock.calls).toEqual([["1234567890"]]);
+
+			await dropConnection();
+			await vi.advanceTimersByTimeAsync(60_000);
+			expect(fetchChannelDifference).toHaveBeenCalledTimes(2);
+		} finally {
+			handler.stop();
+			await client.destroy();
 		}
 	});
 
